@@ -24,10 +24,9 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
   const [savedBanner, setSavedBanner] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [minAge, setMinAge] = useState(25);
-  const [maxAge, setMaxAge] = useState(38);
+  const [minAgeInput, setMinAgeInput] = useState('25');
+  const [maxAgeInput, setMaxAgeInput] = useState('38');
   const [preferredGenders, setPreferredGenders] = useState<GenderOption[]>(['woman']);
-  const [maxDistanceKm, setMaxDistanceKm] = useState(50);
   const [relationshipIntent, setRelationshipIntent] = useState<RelationshipIntent>('long-term');
   const [dealbreakersText, setDealbreakersText] = useState('');
   const [activeForMatching, setActiveForMatching] = useState(true);
@@ -59,8 +58,8 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
 
         if (active && prefSnap.exists()) {
           const d = prefSnap.data() as MatchPreferences;
-          setMinAge(d.minAge);
-          setMaxAge(d.maxAge);
+          setMinAgeInput(String(d.minAge));
+          setMaxAgeInput(String(d.maxAge));
           if (loadedProfileGender === 'man') {
             setPreferredGenders(['woman']);
           } else if (loadedProfileGender === 'woman') {
@@ -71,7 +70,6 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
             );
             setPreferredGenders(binaryOnly.length ? [binaryOnly[0]] : ['woman']);
           }
-          setMaxDistanceKm(d.maxDistanceKm);
           setRelationshipIntent(d.relationshipIntent);
           setDealbreakersText((d.dealbreakers || []).join(', '));
         } else if (active && loadedProfileGender) {
@@ -95,12 +93,17 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
     setError(null);
     setSavedBanner(false);
 
-    if (!Number.isFinite(minAge) || !Number.isFinite(maxAge) || minAge < 18 || maxAge > 99 || minAge > maxAge) {
-      setError('Minimum age must be at least 18 and no greater than maximum age.');
-      return;
-    }
-    if (!Number.isFinite(maxDistanceKm) || maxDistanceKm < 5 || maxDistanceKm > 5000) {
-      setError('Maximum distance must be between 5 and 5000 km.');
+    const parsedMinAge = minAgeInput.trim() === '' ? NaN : Number(minAgeInput);
+    const parsedMaxAge = maxAgeInput.trim() === '' ? NaN : Number(maxAgeInput);
+
+    if (
+      !Number.isFinite(parsedMinAge) ||
+      !Number.isFinite(parsedMaxAge) ||
+      parsedMinAge < 18 ||
+      parsedMaxAge > 99 ||
+      parsedMinAge > parsedMaxAge
+    ) {
+      setError('Minimum age must be between 18 and 99 and no greater than maximum age.');
       return;
     }
     if (preferredGenders.length === 0) {
@@ -114,9 +117,9 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
       .filter(Boolean)
       .slice(0, 10);
 
-    const cleanMinAge = Math.round(minAge);
-    const cleanMaxAge = Math.round(maxAge);
-    const cleanMaxDistance = Math.round(maxDistanceKm);
+    const cleanMinAge = Math.round(parsedMinAge);
+    const cleanMaxAge = Math.round(parsedMaxAge);
+    const cleanMaxDistance = 5000;
     const effectivePreferredGenders: GenderOption[] =
       profileGender === 'man'
         ? ['woman']
@@ -206,11 +209,13 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
               </label>
               <input
                 id="pref-min-age"
-                type="number"
-                min={18}
-                max={99}
-                value={minAge}
-                onChange={(e) => setMinAge(Number(e.target.value))}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={2}
+                placeholder="18"
+                value={minAgeInput}
+                onChange={(e) => setMinAgeInput(e.target.value.replace(/\D/g, '').slice(0, 2))}
                 className="w-full px-3.5 py-2.5 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none tabular-nums"
               />
             </div>
@@ -220,11 +225,13 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
               </label>
               <input
                 id="pref-max-age"
-                type="number"
-                min={18}
-                max={99}
-                value={maxAge}
-                onChange={(e) => setMaxAge(Number(e.target.value))}
+                type="text"
+                inputMode="numeric"
+                pattern="[0-9]*"
+                maxLength={2}
+                placeholder="99"
+                value={maxAgeInput}
+                onChange={(e) => setMaxAgeInput(e.target.value.replace(/\D/g, '').slice(0, 2))}
                 className="w-full px-3.5 py-2.5 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none tabular-nums"
               />
             </div>
@@ -266,38 +273,21 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
             )}
           </div>
 
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div>
-              <label htmlFor="pref-dist" className="block text-xs font-bold text-black mb-1.5">
-                Maximum Distance (km)
-              </label>
-              <input
-                id="pref-dist"
-                type="number"
-                min={5}
-                max={5000}
-                value={maxDistanceKm}
-                onChange={(e) => setMaxDistanceKm(Number(e.target.value))}
-                className="w-full px-3.5 py-2.5 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none tabular-nums"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="pref-intent" className="block text-xs font-bold text-black mb-1.5">
-                Relationship Intent Alignment
-              </label>
-              <select
-                id="pref-intent"
-                value={relationshipIntent}
-                onChange={(e) => setRelationshipIntent(e.target.value as RelationshipIntent)}
-                className="w-full px-3.5 py-2.5 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none"
-              >
-                <option value="long-term">Long-term partnership</option>
-                <option value="life-partner">Life partner</option>
-                <option value="marriage">Marriage-minded</option>
-                <option value="open-intentional">Open &amp; intentional</option>
-              </select>
-            </div>
+          <div>
+            <label htmlFor="pref-intent" className="block text-xs font-bold text-black mb-1.5">
+              Relationship Intent Alignment
+            </label>
+            <select
+              id="pref-intent"
+              value={relationshipIntent}
+              onChange={(e) => setRelationshipIntent(e.target.value as RelationshipIntent)}
+              className="w-full px-3.5 py-2.5 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none"
+            >
+              <option value="long-term">Long-term partnership</option>
+              <option value="life-partner">Life partner</option>
+              <option value="marriage">Marriage-minded</option>
+              <option value="open-intentional">Open &amp; intentional</option>
+            </select>
           </div>
 
           <div>

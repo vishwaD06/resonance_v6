@@ -159,6 +159,9 @@ export interface WaitlistEntry {
   name: string;
   email: string;
   city: string;
+  userId?: string;
+  source?: 'landing' | 'no_match_pool';
+  status?: 'waiting' | 'matched';
   createdAt?: unknown;
 }
 

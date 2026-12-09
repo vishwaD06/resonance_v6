@@ -209,10 +209,13 @@ service cloud.firestore {
 
     function isValidWaitlistEntry(data) {
       return data.keys().hasAll(['name', 'email', 'city', 'createdAt'])
-        && data.keys().hasOnly(['name', 'email', 'city', 'createdAt'])
+        && data.keys().hasOnly(['name', 'email', 'city', 'userId', 'source', 'status', 'createdAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
         && data.city is string && data.city.size() >= 1 && data.city.size() <= 80
+        && (!('userId' in data) || isValidId(data.userId))
+        && (!('source' in data) || data.source in ['landing', 'no_match_pool'])
+        && (!('status' in data) || data.status in ['waiting', 'matched'])
         && data.createdAt is timestamp;
     }
 
@@ -314,11 +317,24 @@ service cloud.firestore {
     // Waitlist Collection
     // -------------------------------------------------------------------------
     match /waitlist/{entryId} {
-      allow get: if isValidId(entryId) && isAdmin();
+      allow get: if isValidId(entryId) && (
+        isAdmin()
+        || (isVerifiedUser() && entryId == 'wait_' + request.auth.uid)
+      );
       allow list: if isBootstrapAdmin();
       allow create: if isValidId(entryId)
         && isValidWaitlistEntry(incoming())
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (!('userId' in incoming()) || (isVerifiedUser() && incoming().userId == request.auth.uid && entryId == 'wait_' + request.auth.uid));
+      allow update: if isValidId(entryId)
+        && isVerifiedUser()
+        && entryId == 'wait_' + request.auth.uid
+        && isValidWaitlistEntry(incoming())
+        && incoming().createdAt == request.time
+        && (!('userId' in incoming()) || incoming().userId == request.auth.uid);
+      allow delete: if isValidId(entryId)
+        && isVerifiedUser()
+        && entryId == 'wait_' + request.auth.uid;
     }
 
     // -------------------------------------------------------------------------

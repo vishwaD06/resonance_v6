@@ -22,7 +22,6 @@ import {
   OperationType,
   runWithTokenRetry,
 } from '../lib/firestoreError';
-import { resolveCityCoordinates, roundCoordinate } from '../lib/location';
 import { GenderOption, InterviewTurn, MatchProfile, RelationshipIntent } from '../types';
 
 interface InterviewViewProps {
@@ -39,10 +38,9 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
 
   // Basics form state
   const [firstName, setFirstName] = useState('');
-  const [age, setAge] = useState<number>(29);
+  const [ageInput, setAgeInput] = useState<string>('29');
   const [gender, setGender] = useState<GenderOption>('woman');
   const [city, setCity] = useState('');
-  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [occupation, setOccupation] = useState('');
   const [relationshipIntent, setRelationshipIntent] = useState<RelationshipIntent>('long-term');
   const [basicsSaved, setBasicsSaved] = useState(false);
@@ -73,12 +71,9 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           const p = profileSnap.data() as MatchProfile;
           setProfile(p);
           setFirstName(p.firstName);
-          setAge(p.age);
+          setAgeInput(String(p.age));
           setGender(p.gender === 'man' || p.gender === 'woman' ? p.gender : 'woman');
           setCity(p.city);
-          if (typeof p.lat === 'number' && typeof p.lng === 'number') {
-            setCoords({ lat: p.lat, lng: p.lng });
-          }
           setOccupation(p.occupation);
           setRelationshipIntent(p.relationshipIntent);
           setBasicsSaved(true);
@@ -102,7 +97,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             }))
             .sort((a, b) => a.turnIndex - b.turnIndex);
           setTurns(loadedTurns);
-          if (loadedTurns.filter((t) => t.role === 'user').length >= 2) {
+          if (loadedTurns.filter((t) => t.role === 'user').length >= 5) {
             setReadyToComplete(true);
           }
         }
@@ -170,18 +165,12 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
     e.preventDefault();
     setError(null);
 
-    if (!firstName.trim() || !city.trim() || !Number.isFinite(age) || age < 18 || age > 99) {
+    const parsedAge = ageInput.trim() === '' ? NaN : Number(ageInput);
+    if (!firstName.trim() || !city.trim() || !Number.isFinite(parsedAge) || parsedAge < 18 || parsedAge > 99) {
       setError('Please enter your first name, a valid age (18–99), and your city.');
       return;
     }
-
-    const resolvedCoords = coords ?? resolveCityCoordinates(city);
-    const geoFields = resolvedCoords
-      ? {
-          lat: roundCoordinate(resolvedCoords.lat),
-          lng: roundCoordinate(resolvedCoords.lng),
-        }
-      : {};
+    const cleanAge = Math.round(parsedAge);
 
     setSendingTurn(true);
     try {
@@ -192,7 +181,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           await setDoc(profileRef, {
             userId: uid,
             firstName: firstName.trim().slice(0, 40),
-            age: Math.round(age),
+            age: cleanAge,
             gender,
             city: city.trim().slice(0, 80),
             occupation: occupation.trim().slice(0, 80),
@@ -206,19 +195,17 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             activeForMatching: false,
             isStarterPool: false,
             accountStatus: userAccount?.status === 'suspended' ? 'suspended' : 'active',
-            ...geoFields,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         } else {
           await updateDoc(profileRef, {
             firstName: firstName.trim().slice(0, 40),
-            age: Math.round(age),
+            age: cleanAge,
             gender,
             city: city.trim().slice(0, 80),
             occupation: occupation.trim().slice(0, 80),
             relationshipIntent,
-            ...geoFields,
             updatedAt: serverTimestamp(),
           });
         }
@@ -298,6 +285,9 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
       const token = await getFreshToken();
       if (!token) throw new Error('Authentication session unavailable.');
 
+      const parsedAge = ageInput.trim() === '' ? 29 : Number(ageInput);
+      const safeAge = Number.isFinite(parsedAge) ? Math.min(99, Math.max(18, Math.round(parsedAge))) : 29;
+
       const extracted = await postApiJson<{
         bioSummary: string;
         communicationStyle: string;
@@ -311,7 +301,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           turns: turns.map((t) => ({ role: t.role, content: t.content })),
           basics: {
             firstName: firstName.trim(),
-            age: Math.round(age),
+            age: safeAge,
             city: city.trim(),
             occupation: occupation.trim(),
             relationshipIntent,
@@ -323,7 +313,6 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
         },
       );
 
-      const safeAge = Number.isFinite(age) ? Math.min(99, Math.max(18, Math.round(age))) : 29;
       const safeCoreValues = Array.isArray(extracted.coreValues)
         ? extracted.coreValues
             .map((v) => String(v || '').trim().slice(0, 60))
@@ -333,14 +322,6 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
       const safeEmbedding = Array.isArray(extracted.embedding)
         ? extracted.embedding.filter((n) => typeof n === 'number' && Number.isFinite(n)).slice(0, 4096)
         : [];
-
-      const resolvedCoords = coords ?? resolveCityCoordinates(city);
-      const geoFields = resolvedCoords
-        ? {
-            lat: roundCoordinate(resolvedCoords.lat),
-            lng: roundCoordinate(resolvedCoords.lng),
-          }
-        : {};
 
       const updatedFields = {
         firstName: firstName.trim().slice(0, 40),
@@ -357,7 +338,6 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
         interviewCompleted: true,
         activeForMatching: userAccount?.status !== 'paused' && userAccount?.status !== 'suspended',
         accountStatus: userAccount?.status ?? 'active',
-        ...geoFields,
       };
 
       const profileRef = doc(db, 'profiles', uid);
@@ -468,7 +448,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           <div className="px-4 py-2 bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl text-xs font-bold text-black flex items-center gap-2.5 tabular-nums">
             <span>Topic: {suggestedTopic}</span>
             <span aria-hidden="true">·</span>
-            <span>{userTurnCount} responses</span>
+            <span>{Math.min(userTurnCount, 5)}/5 answered</span>
           </div>
         </div>
 
@@ -603,11 +583,13 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
                 </label>
                 <input
                   id="int-age"
-                  type="number"
-                  min={18}
-                  max={99}
-                  value={age}
-                  onChange={(e) => setAge(Number(e.target.value))}
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={2}
+                  placeholder="29"
+                  value={ageInput}
+                  onChange={(e) => setAgeInput(e.target.value.replace(/\D/g, '').slice(0, 2))}
                   required
                   className="w-full px-3.5 py-2.5 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none tabular-nums"
                 />
@@ -636,38 +618,11 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
                   id="int-city"
                   type="text"
                   value={city}
-                  onChange={(e) => {
-                    setCity(e.target.value);
-                    setCoords(null);
-                  }}
+                  onChange={(e) => setCity(e.target.value)}
                   placeholder="San Francisco or Pune"
                   required
                   className="w-full px-3.5 py-2.5 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
                 />
-                {typeof navigator !== 'undefined' && 'geolocation' in navigator && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.geolocation.getCurrentPosition(
-                        (pos) => {
-                          setCoords({
-                            lat: roundCoordinate(pos.coords.latitude),
-                            lng: roundCoordinate(pos.coords.longitude),
-                          });
-                        },
-                        () => {
-                          setError('Unable to read GPS location; city name matching will be used.');
-                        },
-                        { timeout: 8000 },
-                      );
-                    }}
-                    className="mt-1.5 text-[11px] font-bold underline text-black/80 cursor-pointer"
-                  >
-                    {coords
-                      ? `Location pin saved (${coords.lat}, ${coords.lng})`
-                      : 'Optional: Pin approximate city coordinates for distance filtering'}
-                  </button>
-                )}
               </div>
 
               <div>
@@ -716,10 +671,10 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             <div className="bg-white border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden flex flex-col">
               <div className="px-6 py-3.5 bg-[#171e19] text-white border-b-2 border-black flex items-center justify-between">
                 <span className="font-mono text-xs font-bold text-[#ffe17c]">
-                  INTERVIEW_SESSION · LIVE
+                  INTERVIEW_SESSION · {Math.min(userTurnCount + 1, 5)} OF 5
                 </span>
                 <span className="text-xs font-medium text-[#b7c6c2]">
-                  Speak candidly · 1–2 questions
+                  Speak practically · 4–5 high-signal questions
                 </span>
               </div>
 
@@ -780,51 +735,60 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
                 <form onSubmit={handleSendReply} className="flex flex-col sm:flex-row gap-3">
                   <textarea
                     rows={2}
+                    disabled={userTurnCount >= 5}
                     value={draftReply}
                     onChange={(e) => setDraftReply(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
+                      if (e.key === 'Enter' && !e.shiftKey && userTurnCount < 5) {
                         e.preventDefault();
                         void handleSendReply(e);
                       }
                     }}
-                    placeholder="Share candidly—a few thoughtful sentences help our matching engine most..."
-                    className="flex-1 px-4 py-2.5 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none resize-none"
+                    placeholder={
+                      userTurnCount >= 5
+                        ? 'All 5 questions answered—click Synthesize Profile to finish.'
+                        : 'Share practical, real-life details so our matching engine can sharply match you...'
+                    }
+                    className="flex-1 px-4 py-2.5 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none resize-none disabled:opacity-60"
                   />
                   <div className="flex sm:flex-col gap-2.5 justify-end">
                     <button
                       type="submit"
-                      disabled={sendingTurn || !draftReply.trim()}
-                      className="nb-btn-primary inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-bold cursor-pointer whitespace-nowrap shrink-0"
+                      disabled={sendingTurn || !draftReply.trim() || userTurnCount >= 5}
+                      className="nb-btn-primary inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-bold cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50"
                     >
                       <Send className="w-4 h-4" />
                       <span>Reply</span>
                     </button>
 
-                    {userTurnCount >= 1 && (
+                    {userTurnCount >= 4 && (
                       <button
                         type="button"
                         disabled={synthesizing || sendingTurn}
                         onClick={handleSynthesizeProfile}
                         className={`inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold cursor-pointer whitespace-nowrap shrink-0 ${
-                          readyToComplete || userTurnCount >= 2
+                          readyToComplete || userTurnCount >= 5
                             ? 'nb-btn-yellow'
                             : 'nb-btn-secondary'
                         }`}
                       >
                         <span>
-                          {synthesizing ? 'Synthesizing...' : 'Synthesize Profile'}
+                          {synthesizing
+                            ? 'Synthesizing...'
+                            : userTurnCount >= 5 || readyToComplete
+                              ? 'Synthesize Profile'
+                              : 'Synthesize (4/5)'}
                         </span>
                       </button>
                     )}
                   </div>
                 </form>
                 <p className="mt-3 text-xs font-bold text-black/80">
-                  {userTurnCount === 0
-                    ? 'Answer 1 question to unlock profile synthesis (2 questions max).'
-                    : readyToComplete || userTurnCount >= 2
-                      ? 'Your quick interview is complete—click Synthesize Profile to save your portrait and start matching.'
-                      : 'You can synthesize your profile right now, or answer this final follow-up question for extra depth.'}
+                  {userTurnCount < 4
+                    ? `Question ${userTurnCount + 1} of 5 — share practical, real-life details (${4 - userTurnCount} more to unlock synthesis, 5 for full match precision).`
+                    : readyToComplete || userTurnCount >= 5
+                      ? 'All 5 practical questions complete—click Synthesize Profile to save your portrait and start matching.'
+                      : '4 of 5 answered—reply to this final question for strongest match accuracy, or synthesize your profile now.'}
                 </p>
               </div>
             </div>

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   collection,
+  deleteDoc,
   doc,
   getDoc,
   getDocs,
@@ -96,8 +97,11 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
   const [findingMatch, setFindingMatch] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [eligiblePoolCount, setEligiblePoolCount] = useState<number | null>(null);
+  const [matchesLoaded, setMatchesLoaded] = useState(false);
+  const [onWaitlist, setOnWaitlist] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const autoWaitlistedRef = React.useRef(false);
 
   // Chat state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -146,15 +150,21 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
 
     async function loadMine() {
       try {
-        const [pSnap, prefSnap] = await runWithTokenRetry(() =>
+        const [pSnap, prefSnap, wlSnap] = await runWithTokenRetry(() =>
           Promise.all([
             getDoc(doc(db, 'profiles', uid)),
             getDoc(doc(db, 'preferences', uid)),
+            getDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => null),
           ]),
         );
         if (active) {
           setMyProfile(pSnap.exists() ? (pSnap.data() as MatchProfile) : null);
           setMyPrefs(prefSnap.exists() ? (prefSnap.data() as MatchPreferences) : null);
+          const alreadyWaiting = Boolean(
+            wlSnap && wlSnap.exists() && wlSnap.data()?.status !== 'matched',
+          );
+          setOnWaitlist(alreadyWaiting);
+          if (alreadyWaiting) autoWaitlistedRef.current = true;
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.GET, `profiles/${uid}`);
@@ -187,6 +197,7 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
           .map((d) => ({ id: d.id, ...(d.data() as Omit<CuratedMatch, 'id'>) }))
           .sort((a, b) => toMs(b.createdAt) - toMs(a.createdAt));
         setMatches(list);
+        setMatchesLoaded(true);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'matches'),
     );
@@ -267,6 +278,63 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
       ? activeMatch.aAccepted
       : activeMatch.bAccepted
     : false;
+
+  const queueProfileToWaitlist = React.useCallback(
+    async (profile: MatchProfile): Promise<boolean> => {
+      if (!uid) return false;
+      const safeName = (profile.firstName || 'Member').trim().slice(0, 80) || 'Member';
+      const safeEmail =
+        (firebaseUser?.email || '').trim().slice(0, 254) || 'member@resonance.local';
+      const safeCity = (profile.city || 'Local').trim().slice(0, 80) || 'Local';
+      try {
+        await runWithTokenRetry(() =>
+          setDoc(doc(db, 'waitlist', `wait_${uid}`), {
+            name: safeName,
+            email: safeEmail,
+            city: safeCity,
+            userId: uid,
+            source: 'no_match_pool',
+            status: 'waiting',
+            createdAt: serverTimestamp(),
+          }),
+        );
+        setOnWaitlist(true);
+        autoWaitlistedRef.current = true;
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [uid, firebaseUser?.email],
+  );
+
+  // Automatically place active unmatched profiles on the Waiting List when 0 eligible candidates exist
+  useEffect(() => {
+    if (
+      !uid ||
+      !matchesLoaded ||
+      activeMatch ||
+      candidatePreview ||
+      !myProfile?.interviewCompleted ||
+      !isEligibleAccount(myProfile) ||
+      eligiblePoolCount !== 0 ||
+      onWaitlist ||
+      autoWaitlistedRef.current
+    ) {
+      return;
+    }
+    autoWaitlistedRef.current = true;
+    void queueProfileToWaitlist(myProfile);
+  }, [
+    uid,
+    matchesLoaded,
+    activeMatch,
+    candidatePreview,
+    myProfile,
+    eligiblePoolCount,
+    onWaitlist,
+    queueProfileToWaitlist,
+  ]);
 
   // Listen to messages & concierge when mutual
   useEffect(() => {
@@ -367,8 +435,12 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
 
       if (shortlist.length === 0) {
         setCandidatePreview(null);
-        setError(
-          'No eligible new members match all compatibility rules (Male ↔ Female, 18+, mutual age range, distance, active account, unblocked, unswiped) right now.',
+        const queued = await queueProfileToWaitlist(myProfile);
+        setError(null);
+        setNotice(
+          queued
+            ? 'No eligible match is available right now. Your profile has been added to the Waiting List so you can be matched as soon as someone compatible joins.'
+            : 'No eligible new members match your compatibility rules (Male ↔ Female, 18+, mutual age range, active account, unblocked, unswiped) right now.',
         );
         return;
       }
@@ -502,6 +574,8 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
             updatedAt: serverTimestamp(),
           }),
         );
+        await deleteDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => {});
+        setOnWaitlist(false);
         setNotice(`Mutual match created with ${candidate.firstName}. Private chat is now unlocked.`);
       } else {
         setNotice(
@@ -792,10 +866,17 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
               Your Curated Match
             </h1>
           </div>
-          <span className="px-4 py-1.5 bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black tabular-nums">
-            {matches.filter((m) => m.status === 'mutual').length} mutual match
-            {matches.filter((m) => m.status === 'mutual').length === 1 ? '' : 'es'}
-          </span>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {onWaitlist && !activeMatch && (
+              <span className="px-4 py-1.5 bg-[#b7c6c2] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black">
+                On Waiting List
+              </span>
+            )}
+            <span className="px-4 py-1.5 bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black tabular-nums">
+              {matches.filter((m) => m.status === 'mutual').length} mutual match
+              {matches.filter((m) => m.status === 'mutual').length === 1 ? '' : 'es'}
+            </span>
+          </div>
         </div>
 
         {error && (
@@ -928,14 +1009,17 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
                   Run your compatibility search
                 </h2>
                 <p className="text-sm font-medium text-black/80 leading-relaxed mb-4">
-                  Every candidate passes 9 deterministic eligibility gates first (Male ↔ Female,
-                  18+, mutual age range, mutual distance, active account status, excluding blocked,
-                  swiped, and already matched profiles), then Groq ranks your strongest fit.
+                  Every candidate passes 8 deterministic eligibility gates first (Male ↔ Female,
+                  18+, mutual age range, active account status, excluding blocked, swiped, and
+                  already matched profiles), then Groq ranks your strongest fit. If no match is
+                  available yet, your profile automatically moves to the Waiting List.
                 </p>
                 {eligiblePoolCount !== null && (
                   <p className="mb-5 font-mono text-xs font-bold text-black/80 tabular-nums">
                     {eligiblePoolCount === 0
-                      ? '0 eligible unswiped members match all filters right now.'
+                      ? onWaitlist
+                        ? '0 eligible matches right now — your profile is queued on the Waiting List.'
+                        : '0 eligible unswiped members match all filters right now.'
                       : `${eligiblePoolCount} eligible verified member${eligiblePoolCount === 1 ? '' : 's'} currently available`}
                   </p>
                 )}

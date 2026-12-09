@@ -411,10 +411,24 @@ export function AdminOpsView() {
                   <p className="p-5 text-xs font-bold text-black/70">No waitlist entries yet.</p>
                 ) : (
                   waitlist.map((w) => (
-                    <div key={w.id} className="px-5 py-3.5 text-xs flex justify-between gap-4">
-                      <span className="font-bold text-black">
-                        {w.name} · {w.email}
-                      </span>
+                    <div
+                      key={w.id}
+                      className="px-5 py-3.5 text-xs flex flex-wrap items-center justify-between gap-3"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-bold text-black">
+                          {w.name} · {w.email}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-lg border border-black font-mono text-[10px] font-bold uppercase ${
+                            w.source === 'no_match_pool'
+                              ? 'bg-[#ffe17c] text-black'
+                              : 'bg-[#b7c6c2] text-black'
+                          }`}
+                        >
+                          {w.source === 'no_match_pool' ? 'Waiting List' : 'Landing'}
+                        </span>
+                      </div>
                       <span className="font-mono font-bold text-black/75">{w.city}</span>
                     </div>
                   ))

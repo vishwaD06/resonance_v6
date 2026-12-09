@@ -162,12 +162,15 @@
     },
     "WaitlistEntry": {
       "title": "WaitlistEntry",
-      "description": "Landing page waitlist submission.",
+      "description": "Landing page or no-match waiting list submission.",
       "type": "object",
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "email": { "type": "string", "format": "email", "maxLength": 254 },
         "city": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "source": { "type": "string", "enum": ["landing", "no_match_pool"] },
+        "status": { "type": "string", "enum": ["waiting", "matched"] },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["name", "email", "city", "createdAt"]

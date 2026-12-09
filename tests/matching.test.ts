@@ -41,7 +41,7 @@ test('cosineSimilarity computes exact similarity scores and handles edge cases',
   assert.equal(cosineSimilarity([0, 0], [1, 1]), 0);
 });
 
-test('filterAndRankCandidates enforces Male<->Female, mutual age range, distance, blocks, swipes, matches, and active status', () => {
+test('filterAndRankCandidates enforces Male<->Female, mutual age range, blocks, swipes, matches, and active status without distance limits', () => {
   const member = makeProfile({
     userId: 'member_1',
     gender: 'man',
@@ -82,8 +82,14 @@ test('filterAndRankCandidates enforces Male<->Female, mutual age range, distance
     makeProfile({ userId: 'same_gender', gender: 'man', age: 30 }),
     // Gender mismatch (non-binary) -> excluded
     makeProfile({ userId: 'non_binary_cand', gender: 'non-binary', age: 30 }),
-    // Out of distance (New York vs SF) -> excluded
-    makeProfile({ userId: 'far_city', gender: 'woman', age: 30, city: 'New York' }),
+    // Cross-city candidate (distance removed) -> eligible
+    makeProfile({
+      userId: 'far_city',
+      gender: 'woman',
+      age: 30,
+      city: 'New York',
+      embedding: [0.6, 0.8, 0, 0],
+    }),
     // Dealbreaker keyword -> excluded
     makeProfile({
       userId: 'smoker',
@@ -128,9 +134,10 @@ test('filterAndRankCandidates enforces Male<->Female, mutual age range, distance
     matchedUserIds: new Set(['already_matched']),
   });
 
-  assert.equal(ranked.length, 2);
+  assert.equal(ranked.length, 3);
   assert.equal(ranked[0].userId, 'match_best');
-  assert.equal(ranked[1].userId, 'match_low');
+  assert.equal(ranked[1].userId, 'far_city');
+  assert.equal(ranked[2].userId, 'match_low');
   assert.ok(ranked[0].similarityScore > ranked[1].similarityScore);
 });
 

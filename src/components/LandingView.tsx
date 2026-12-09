@@ -44,7 +44,7 @@ const FEATURES = [
   {
     icon: ShieldCheck,
     title: 'Hard Filter Isolation',
-    body: 'Explicit boundaries—age range, distance, intent, and dealbreakers—filter candidates deterministically before AI scoring.',
+    body: 'Explicit boundaries—age range, Male ↔ Female compatibility, and intent—filter candidates deterministically before AI scoring.',
   },
   {
     icon: Sparkles,
@@ -424,7 +424,7 @@ export function LandingView({ onGetStarted }: LandingViewProps) {
               {
                 num: '01',
                 title: 'Talk With Resonance',
-                body: 'Verify your email and complete a candid 1–2 question AI interview. Resonance extracts your values and builds your semantic profile vector.',
+                body: 'Verify your email and complete a 5-question practical AI interview covering lifestyle, conflict, ambition, and values so Resonance can distinguish real compatibility.',
                 circleClass: 'border-[#b7c6c2] text-[#b7c6c2] shadow-[0_0_0_4px_rgba(183,198,194,0.22)]',
               },
               {

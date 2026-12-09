@@ -26,12 +26,13 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
 
   const [minAge, setMinAge] = useState(25);
   const [maxAge, setMaxAge] = useState(38);
-  const [preferredGenders, setPreferredGenders] = useState<GenderOption[]>(['woman', 'man', 'non-binary']);
+  const [preferredGenders, setPreferredGenders] = useState<GenderOption[]>(['woman']);
   const [maxDistanceKm, setMaxDistanceKm] = useState(50);
   const [relationshipIntent, setRelationshipIntent] = useState<RelationshipIntent>('long-term');
   const [dealbreakersText, setDealbreakersText] = useState('');
   const [activeForMatching, setActiveForMatching] = useState(true);
   const [hasProfile, setHasProfile] = useState(false);
+  const [profileGender, setProfileGender] = useState<GenderOption | null>(null);
 
   useEffect(() => {
     if (!uid) return;
@@ -47,20 +48,34 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
           ]),
         );
 
+        let loadedProfileGender: GenderOption | null = null;
+        if (active && profSnap.exists()) {
+          const p = profSnap.data() as MatchProfile;
+          setHasProfile(true);
+          setActiveForMatching(p.activeForMatching && (p.accountStatus ?? 'active') === 'active');
+          loadedProfileGender = p.gender;
+          setProfileGender(p.gender);
+        }
+
         if (active && prefSnap.exists()) {
           const d = prefSnap.data() as MatchPreferences;
           setMinAge(d.minAge);
           setMaxAge(d.maxAge);
-          setPreferredGenders(d.preferredGenders);
+          if (loadedProfileGender === 'man') {
+            setPreferredGenders(['woman']);
+          } else if (loadedProfileGender === 'woman') {
+            setPreferredGenders(['man']);
+          } else {
+            const binaryOnly = (d.preferredGenders || []).filter(
+              (g): g is GenderOption => g === 'woman' || g === 'man',
+            );
+            setPreferredGenders(binaryOnly.length ? [binaryOnly[0]] : ['woman']);
+          }
           setMaxDistanceKm(d.maxDistanceKm);
           setRelationshipIntent(d.relationshipIntent);
           setDealbreakersText((d.dealbreakers || []).join(', '));
-        }
-
-        if (active && profSnap.exists()) {
-          const p = profSnap.data() as MatchProfile;
-          setHasProfile(true);
-          setActiveForMatching(p.activeForMatching);
+        } else if (active && loadedProfileGender) {
+          setPreferredGenders([loadedProfileGender === 'man' ? 'woman' : 'man']);
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.GET, `preferences/${uid}`);
@@ -74,12 +89,6 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
       active = false;
     };
   }, [uid]);
-
-  const toggleGender = (g: GenderOption) => {
-    setPreferredGenders((prev) =>
-      prev.includes(g) ? prev.filter((item) => item !== g) : [...prev, g],
-    );
-  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,15 +114,30 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
       .filter(Boolean)
       .slice(0, 10);
 
+    const cleanMinAge = Math.round(minAge);
+    const cleanMaxAge = Math.round(maxAge);
+    const cleanMaxDistance = Math.round(maxDistanceKm);
+    const effectivePreferredGenders: GenderOption[] =
+      profileGender === 'man'
+        ? ['woman']
+        : profileGender === 'woman'
+          ? ['man']
+          : preferredGenders.filter((g) => g === 'woman' || g === 'man').slice(0, 1);
+
+    if (effectivePreferredGenders.length === 0) {
+      setError('Select Female or Male preference.');
+      return;
+    }
+
     setSaving(true);
     try {
       await runWithTokenRetry(async () => {
         await setDoc(doc(db, 'preferences', uid), {
           userId: uid,
-          minAge: Math.round(minAge),
-          maxAge: Math.round(maxAge),
-          preferredGenders,
-          maxDistanceKm: Math.round(maxDistanceKm),
+          minAge: cleanMinAge,
+          maxAge: cleanMaxAge,
+          preferredGenders: effectivePreferredGenders,
+          maxDistanceKm: cleanMaxDistance,
           relationshipIntent,
           dealbreakers,
           updatedAt: serverTimestamp(),
@@ -122,6 +146,10 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
         if (hasProfile) {
           await updateDoc(doc(db, 'profiles', uid), {
             activeForMatching,
+            accountStatus: activeForMatching ? 'active' : 'paused',
+            prefMinAge: cleanMinAge,
+            prefMaxAge: cleanMaxAge,
+            maxDistanceKm: cleanMaxDistance,
             updatedAt: serverTimestamp(),
           });
         }
@@ -204,27 +232,38 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
 
           <div>
             <span className="block text-xs font-bold text-black mb-2">
-              Interested in Meeting
+              Gender Compatibility (Male ↔ Female Only)
             </span>
-            <div className="flex flex-wrap gap-2.5">
-              {(['woman', 'man', 'non-binary'] as GenderOption[]).map((g) => {
-                const selected = preferredGenders.includes(g);
-                return (
-                  <button
-                    key={g}
-                    type="button"
-                    onClick={() => toggleGender(g)}
-                    className={`px-4 py-2 text-xs font-bold rounded-xl border-2 border-black transition-all cursor-pointer capitalize ${
-                      selected
-                        ? 'bg-black text-[#ffe17c]'
-                        : 'bg-white text-black nb-shadow-sm hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-none'
-                    }`}
-                  >
-                    {g}
-                  </button>
-                );
-              })}
-            </div>
+            {profileGender === 'man' || profileGender === 'woman' ? (
+              <div className="px-4 py-2.5 text-xs font-bold rounded-xl border-2 border-black bg-white text-black inline-block">
+                {profileGender === 'man'
+                  ? 'Looking for: Female profiles (18+)'
+                  : 'Looking for: Male profiles (18+)'}
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2.5">
+                {([
+                  { value: 'woman', label: 'Female' },
+                  { value: 'man', label: 'Male' },
+                ] as Array<{ value: GenderOption; label: string }>).map((opt) => {
+                  const selected = preferredGenders.includes(opt.value);
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setPreferredGenders([opt.value])}
+                      className={`px-4 py-2 text-xs font-bold rounded-xl border-2 border-black transition-all cursor-pointer ${
+                        selected
+                          ? 'bg-black text-[#ffe17c]'
+                          : 'bg-white text-black nb-shadow-sm hover:translate-x-0.5 hover:translate-y-0.5 hover:shadow-none'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           <div className="grid sm:grid-cols-2 gap-4">

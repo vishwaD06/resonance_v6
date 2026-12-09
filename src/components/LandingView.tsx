@@ -49,7 +49,7 @@ const FEATURES = [
   {
     icon: Sparkles,
     title: 'Vector + LLM Re-Ranking',
-    body: 'Semantic trait vectors surface high-affinity candidates, then Groq Llama 3.3 re-ranking explains exactly why you match.',
+    body: 'Semantic trait vectors surface high-affinity candidates, then Groq LLM re-ranking explains exactly why you match.',
   },
   {
     icon: Lock,

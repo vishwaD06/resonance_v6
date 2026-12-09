@@ -1,5 +1,7 @@
 export type GenderOption = 'woman' | 'man' | 'non-binary';
 export type RelationshipIntent = 'long-term' | 'marriage' | 'life-partner' | 'open-intentional';
+export type AccountStatus = 'active' | 'paused' | 'suspended';
+export type SwipeDirection = 'like' | 'pass';
 export type MatchStatus = 'pending' | 'a_accepted' | 'b_accepted' | 'mutual' | 'passed';
 export type ConciergeStatus = 'requested' | 'proposed' | 'confirmed';
 export type InteractionEventType = 'accept' | 'pass' | 'first_message' | 'date_feedback';
@@ -9,7 +11,7 @@ export interface UserAccount {
   email: string;
   displayName: string;
   role: 'member' | 'admin';
-  status: 'active' | 'paused';
+  status: AccountStatus;
   sessionMinAuthTime: number;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -51,6 +53,12 @@ export interface MatchProfile {
   interviewCompleted: boolean;
   activeForMatching: boolean;
   isStarterPool: boolean;
+  prefMinAge?: number;
+  prefMaxAge?: number;
+  maxDistanceKm?: number;
+  lat?: number;
+  lng?: number;
+  accountStatus?: AccountStatus;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -64,6 +72,25 @@ export interface MatchPreferences {
   relationshipIntent: RelationshipIntent;
   dealbreakers: string[];
   updatedAt?: unknown;
+}
+
+export interface UserSwipe {
+  id: string;
+  swipeId: string;
+  fromUserId: string;
+  toUserId: string;
+  direction: SwipeDirection;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface UserBlock {
+  id: string;
+  blockId: string;
+  blockerId: string;
+  blockedId: string;
+  reason: string;
+  createdAt?: unknown;
 }
 
 export interface PartnerSnapshot {

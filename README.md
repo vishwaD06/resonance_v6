@@ -1,16 +1,16 @@
 # Resonance — Curated AI Matchmaking Platform
 
-Resonance is a full-stack curated matchmaking web application built with React, TypeScript, Tailwind CSS, Express, Firebase Authentication & Cloud Firestore, and the Groq API (`llama-3.3-70b-versatile` with `llama-3.1-8b-instant` fallback). Rather than photo swiping, members verify their email, complete a conversational AI onboarding interview, configure deterministic hard preferences, and receive one curated match at a time with a grounded compatibility rationale.
+Resonance is a full-stack curated matchmaking web application built with React, TypeScript, Tailwind CSS, Express, Firebase Authentication & Cloud Firestore, and the Groq API (`openai/gpt-oss-120b` / `openai/gpt-oss-20b` with automatic model discovery fallback). Rather than photo swiping, members verify their email, complete a conversational AI onboarding interview, configure deterministic hard preferences, and receive one curated match at a time with a grounded compatibility rationale.
 
 ## Core Architecture
 
 - **Frontend (`src/`)**: React 19 + TypeScript + Vite SPA styled in a Neo-Brutalist design system (`Cabinet Grotesk` display typography, `Satoshi` body prose, `IBM Plex Mono` telemetry, `#ffe17c` / `#171e19` / `#b7c6c2` surfaces, `2px` solid borders, and hard offset shadows).
 - **Backend (`server.ts`)**: Express server serving Vite middleware in dev (and `dist/` in production) on port `3000`, verifying Firebase ID tokens + `email_verified` claims via `firebase-admin/auth`, and proxying Groq AI API calls:
   - `GET /api/health` — Service health and active AI provider probe
-  - `POST /api/interview/turn` — Multi-turn conversational interview (`llama-3.3-70b-versatile`)
-  - `POST /api/interview/extract` — Structured trait extraction (`llama-3.3-70b-versatile`) + 256-dim semantic trait vector
-  - `POST /api/matching/rerank` — Top candidate re-ranking + *"Why You Matched"* rationale (`llama-3.3-70b-versatile`)
-  - `POST /api/concierge/suggest` — AI-assisted date venue & timing ideas (`llama-3.3-70b-versatile`)
+  - `POST /api/interview/turn` — Multi-turn conversational interview (`openai/gpt-oss-20b` / `openai/gpt-oss-120b`)
+  - `POST /api/interview/extract` — Structured trait extraction (`openai/gpt-oss-120b`) + 256-dim semantic trait vector
+  - `POST /api/matching/rerank` — Top candidate re-ranking + *"Why You Matched"* rationale (`openai/gpt-oss-120b`)
+  - `POST /api/concierge/suggest` — AI-assisted date venue & timing ideas (`openai/gpt-oss-120b`)
 - **Database & Auth (`firebase-blueprint.json`, `firestore.rules`)**:
   - Firebase Auth (Email/Password + Google Sign-In) with mandatory email verification gate and selectable persistence (`local` vs. tab `session`).
   - Live session tracking and remote single/all-device revocation (`users/{uid}/sessions` + `sessionMinAuthTime`).
@@ -22,7 +22,8 @@ Resonance is a full-stack curated matchmaking web application built with React, 
 Configure these environment variables in Render / hosting secrets (or copy `.env.example` to `.env` for local runs):
 
 - `GROQ_API_KEY` — Primary server-side Groq API key (never exposed to browser code)
-- `GROQ_MODEL` — Optional model override (defaults to `llama-3.3-70b-versatile`)
+- `GROQ_MODEL` — Optional reasoning model override (defaults to `openai/gpt-oss-120b`)
+- `GROQ_FAST_MODEL` — Optional fast model override (defaults to `openai/gpt-oss-20b`)
 - `APP_URL` — Public application URL
 
 Firebase client configuration is stored in `firebase-applet-config.json`.

@@ -66,6 +66,9 @@ test('Firestore rules enforce default-deny, email verification gate, and mutual 
   assert.match(rules, /incoming\(\)\.createdAt == request\.time/);
   assert.match(rules, /function isValidCommunityCircle/);
   assert.match(rules, /exists\(\/databases\/\$\(database\)\/documents\/communityCircles\/\$\(circleId\)\/members\/\$\(request\.auth\.uid\)\)/);
+  assert.match(rules, /function isValidUserSwipe/);
+  assert.match(rules, /function isValidUserBlock/);
+  assert.match(rules, /function areMutualMatchPrerequisitesMet/);
 });
 
 test('Client bundle source contains no hardcoded server secrets', () => {

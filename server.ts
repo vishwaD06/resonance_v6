@@ -106,7 +106,11 @@ function extractErrorDetails(err: unknown): { status: number; message: string; r
 }
 
 function isModelUnavailableError(status: number, msg: string): boolean {
-  return status === 404 || status === 400 || /NOT_FOUND|not found|unsupported/i.test(msg);
+  return (
+    status === 404 ||
+    status === 400 ||
+    /NOT_FOUND|not found|unsupported|does not exist|model_not_found|decommissioned/i.test(msg)
+  );
 }
 
 function isTransientUpstreamError(status: number, msg: string): boolean {
@@ -311,6 +315,47 @@ async function callGroqChatJson(
   return { text: content };
 }
 
+let preferredGroqReasoningModel = process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-120b';
+let preferredGroqFastModel =
+  process.env.GROQ_FAST_MODEL?.trim() || process.env.GROQ_MODEL?.trim() || 'openai/gpt-oss-20b';
+
+const GROQ_CHAT_CANDIDATES = [
+  'openai/gpt-oss-20b',
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+  'qwen/qwen3.6-27b',
+  'qwen/qwen3-32b',
+];
+
+async function fetchActiveGroqChatModels(apiKey: string): Promise<string[]> {
+  try {
+    const res = await fetch('https://api.groq.com/openai/v1/models', {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { data?: Array<{ id?: string; active?: boolean }> };
+    const ids = (data.data ?? [])
+      .filter((m) => m?.id && m.active !== false)
+      .map((m) => String(m.id))
+      .filter(
+        (id) =>
+          !/whisper|tts|orpheus|guard|safeguard|embed|compound|playai|distil/i.test(id),
+      );
+    const rank = (id: string) => {
+      if (id === 'openai/gpt-oss-120b') return 0;
+      if (id === 'openai/gpt-oss-20b') return 1;
+      if (id.startsWith('openai/gpt-oss')) return 2;
+      if (id.startsWith('qwen/')) return 3;
+      if (id.includes('llama')) return 4;
+      return 5;
+    };
+    return ids.sort((a, b) => rank(a) - rank(b));
+  } catch {
+    return [];
+  }
+}
+
 async function generateGroqJsonWithFallback(params: {
   contents: string;
   systemInstruction: string;
@@ -322,28 +367,51 @@ async function generateGroqJsonWithFallback(params: {
     throw new Error('GROQ_API_KEY is not configured in server environment variables.');
   }
 
-  const primary =
-    (params.preferReasoning
-      ? process.env.GROQ_MODEL?.trim()
-      : process.env.GROQ_FAST_MODEL?.trim() || process.env.GROQ_MODEL?.trim()) ||
-    'llama-3.3-70b-versatile';
-  const fallback = primary === 'llama-3.1-8b-instant' ? 'llama-3.3-70b-versatile' : 'llama-3.1-8b-instant';
+  const primary = params.preferReasoning ? preferredGroqReasoningModel : preferredGroqFastModel;
+  const staticFallbacks = GROQ_CHAT_CANDIDATES.filter((m) => m !== primary);
+  const queue = [primary, ...staticFallbacks];
+  let discoveredModels = false;
+  let lastError: unknown = null;
 
-  try {
-    return await callGroqChatJson(apiKey, primary, params);
-  } catch (err) {
-    const { status, message, retryAfterMs } = extractErrorDetails(err);
-    if (
-      isModelUnavailableError(status, message) ||
-      isRateLimitError(status, message) ||
-      isTransientUpstreamError(status, message)
-    ) {
-      const waitMs = Math.min(2000, Math.max(500, retryAfterMs ?? 700));
-      await new Promise((r) => setTimeout(r, waitMs));
-      return await callGroqChatJson(apiKey, fallback, params);
+  for (let i = 0; i < queue.length; i += 1) {
+    const model = queue[i];
+    try {
+      const result = await callGroqChatJson(apiKey, model, params);
+      if (params.preferReasoning) {
+        preferredGroqReasoningModel = model;
+      } else {
+        preferredGroqFastModel = model;
+      }
+      return result;
+    } catch (err) {
+      lastError = err;
+      const { status, message, retryAfterMs } = extractErrorDetails(err);
+
+      if (isModelUnavailableError(status, message)) {
+        console.warn(`Groq model ${model} unavailable (${status}), trying next candidate...`);
+        if (!discoveredModels) {
+          discoveredModels = true;
+          const active = await fetchActiveGroqChatModels(apiKey);
+          for (const candidate of active) {
+            if (!queue.includes(candidate)) {
+              queue.push(candidate);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (isRateLimitError(status, message) || isTransientUpstreamError(status, message)) {
+        const waitMs = Math.min(2000, Math.max(400, retryAfterMs ?? 600));
+        await new Promise((r) => setTimeout(r, waitMs));
+        continue;
+      }
+
+      throw err;
     }
-    throw err;
   }
+
+  throw lastError instanceof Error ? lastError : new Error('All Groq model candidates failed.');
 }
 
 async function generateAiJson(params: {

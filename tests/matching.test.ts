@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { areWithinMutualDistance } from '../src/lib/location.ts';
 import {
   cosineSimilarity,
   filterAndRankCandidates,
@@ -23,6 +24,10 @@ function makeProfile(overrides: Partial<MatchProfile> = {}): MatchProfile {
     interviewCompleted: true,
     activeForMatching: true,
     isStarterPool: false,
+    prefMinAge: 25,
+    prefMaxAge: 38,
+    maxDistanceKm: 50,
+    accountStatus: 'active',
     ...overrides,
   };
 }
@@ -36,13 +41,19 @@ test('cosineSimilarity computes exact similarity scores and handles edge cases',
   assert.equal(cosineSimilarity([0, 0], [1, 1]), 0);
 });
 
-test('filterAndRankCandidates applies hard filters before cosine similarity ranking', () => {
-  const member = makeProfile({ userId: 'member_1', embedding: [1, 0, 0, 0] });
+test('filterAndRankCandidates enforces Male<->Female, mutual age range, distance, blocks, swipes, matches, and active status', () => {
+  const member = makeProfile({
+    userId: 'member_1',
+    gender: 'man',
+    age: 30,
+    city: 'San Francisco',
+    embedding: [1, 0, 0, 0],
+  });
   const prefs: MatchPreferences = {
     userId: 'member_1',
     minAge: 28,
     maxAge: 35,
-    preferredGenders: ['woman', 'non-binary'],
+    preferredGenders: ['woman'],
     maxDistanceKm: 50,
     relationshipIntent: 'long-term',
     dealbreakers: ['smoking'],
@@ -51,35 +62,71 @@ test('filterAndRankCandidates applies hard filters before cosine similarity rank
   const pool: MatchProfile[] = [
     // Self -> excluded
     member,
-    // Already seen -> excluded
-    makeProfile({ userId: 'seen_user', gender: 'woman', age: 30, embedding: [1, 0, 0, 0] }),
-    // Out of age range -> excluded
-    makeProfile({ userId: 'too_young', gender: 'woman', age: 24, embedding: [1, 0, 0, 0] }),
-    // Gender mismatch -> excluded
-    makeProfile({ userId: 'gender_mismatch', gender: 'man', age: 30, embedding: [1, 0, 0, 0] }),
+    // Already matched -> excluded
+    makeProfile({ userId: 'already_matched', gender: 'woman', age: 30 }),
+    // Blocked -> excluded
+    makeProfile({ userId: 'blocked_user', gender: 'woman', age: 30 }),
+    // Swiped left / rejected -> excluded
+    makeProfile({ userId: 'swiped_left', gender: 'woman', age: 30 }),
+    // Out of member's age range -> excluded
+    makeProfile({ userId: 'too_young', gender: 'woman', age: 24 }),
+    // Member's age (30) out of candidate's age range (32-40) -> excluded
+    makeProfile({
+      userId: 'mutual_age_mismatch',
+      gender: 'woman',
+      age: 33,
+      prefMinAge: 32,
+      prefMaxAge: 40,
+    }),
+    // Gender mismatch (man <-> man) -> excluded
+    makeProfile({ userId: 'same_gender', gender: 'man', age: 30 }),
+    // Gender mismatch (non-binary) -> excluded
+    makeProfile({ userId: 'non_binary_cand', gender: 'non-binary', age: 30 }),
+    // Out of distance (New York vs SF) -> excluded
+    makeProfile({ userId: 'far_city', gender: 'woman', age: 30, city: 'New York' }),
     // Dealbreaker keyword -> excluded
     makeProfile({
       userId: 'smoker',
       gender: 'woman',
       age: 30,
       lifestyleRhythm: 'Late nights and social smoking.',
-      embedding: [1, 0, 0, 0],
     }),
-    // Inactive -> excluded
+    // Paused / suspended accountStatus -> excluded
     makeProfile({
       userId: 'paused',
       gender: 'woman',
       age: 30,
       activeForMatching: false,
-      embedding: [1, 0, 0, 0],
     }),
-    // Lower similarity eligible candidate
-    makeProfile({ userId: 'match_low', gender: 'woman', age: 31, embedding: [0.3, 0.95, 0, 0] }),
-    // Highest similarity eligible candidate
-    makeProfile({ userId: 'match_best', gender: 'non-binary', age: 33, embedding: [0.95, 0.31, 0, 0] }),
+    makeProfile({
+      userId: 'suspended_user',
+      gender: 'woman',
+      age: 30,
+      accountStatus: 'suspended',
+    }),
+    // Eligible lower similarity
+    makeProfile({
+      userId: 'match_low',
+      gender: 'woman',
+      age: 31,
+      city: 'Oakland',
+      embedding: [0.3, 0.95, 0, 0],
+    }),
+    // Eligible highest similarity
+    makeProfile({
+      userId: 'match_best',
+      gender: 'woman',
+      age: 33,
+      city: 'San Francisco',
+      embedding: [0.95, 0.31, 0, 0],
+    }),
   ];
 
-  const ranked = filterAndRankCandidates(member, prefs, pool, new Set(['seen_user']));
+  const ranked = filterAndRankCandidates(member, prefs, pool, new Set(), {
+    blockedUserIds: new Set(['blocked_user']),
+    swipedUserIds: new Set(['swiped_left']),
+    matchedUserIds: new Set(['already_matched']),
+  });
 
   assert.equal(ranked.length, 2);
   assert.equal(ranked[0].userId, 'match_best');
@@ -87,8 +134,25 @@ test('filterAndRankCandidates applies hard filters before cosine similarity rank
   assert.ok(ranked[0].similarityScore > ranked[1].similarityScore);
 });
 
+test('areWithinMutualDistance respects Haversine distance in both directions', () => {
+  // Pune <-> Mumbai is ~120 km
+  assert.equal(
+    areWithinMutualDistance({ city: 'Pune' }, 50, { city: 'Mumbai' }, 50),
+    false,
+  );
+  assert.equal(
+    areWithinMutualDistance({ city: 'Pune' }, 200, { city: 'Mumbai' }, 200),
+    true,
+  );
+  // Asymmetrical distance preference (one user only wants <= 50km) -> excluded
+  assert.equal(
+    areWithinMutualDistance({ city: 'Pune' }, 200, { city: 'Mumbai' }, 50),
+    false,
+  );
+});
+
 test('filterAndRankCandidates caps shortlist to 20 profiles and excludes legacy starter profiles', () => {
-  const member = makeProfile({ userId: 'member_cap', embedding: [1, 0, 0, 0] });
+  const member = makeProfile({ userId: 'member_cap', gender: 'man', embedding: [1, 0, 0, 0] });
   const largePool = [
     makeProfile({
       userId: 'starter_legacy',

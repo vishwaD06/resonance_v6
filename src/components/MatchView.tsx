@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { motion } from 'motion/react';
 import {
   collection,
@@ -13,13 +13,16 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  Ban,
   CalendarCheck,
   Check,
   CheckCircle2,
   Copy,
+  Heart,
   HeartHandshake,
   MessageSquare,
   Send,
+  ShieldAlert,
   Star,
   X,
 } from 'lucide-react';
@@ -32,7 +35,7 @@ import {
   OperationType,
   runWithTokenRetry,
 } from '../lib/firestoreError';
-import { filterAndRankCandidates } from '../lib/matchingMath';
+import { filterAndRankCandidates, isEligibleAccount } from '../lib/matchingMath';
 import {
   ChatMessage,
   ConciergeRequest,
@@ -40,10 +43,19 @@ import {
   MatchPreferences,
   MatchProfile,
   PartnerSnapshot,
+  UserBlock,
+  UserSwipe,
 } from '../types';
 
 interface MatchViewProps {
   onGoToInterview: () => void;
+}
+
+interface CandidatePreview {
+  candidate: MatchProfile;
+  similarityScore: number;
+  rationale: string;
+  highlights: string[];
 }
 
 function toMs(ts: unknown): number {
@@ -54,6 +66,19 @@ function toMs(ts: unknown): number {
   return 0;
 }
 
+function buildPartnerSnapshot(p: MatchProfile): PartnerSnapshot {
+  const clampAge = (val: number) =>
+    Number.isFinite(val) ? Math.min(99, Math.max(18, Math.round(val))) : 29;
+  return {
+    firstName: (p.firstName || 'Member').trim().slice(0, 40),
+    age: clampAge(p.age),
+    city: (p.city || 'Local').trim().slice(0, 80),
+    occupation: (p.occupation || 'Member').trim().slice(0, 80),
+    bioSummary: (p.bioSummary || '').trim().slice(0, 1200),
+    coreValues: (p.coreValues || []).slice(0, 10),
+  };
+}
+
 export function MatchView({ onGoToInterview }: MatchViewProps) {
   const { firebaseUser, getFreshToken } = useAuth();
   const uid = firebaseUser?.uid || '';
@@ -62,12 +87,17 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
   const [myProfile, setMyProfile] = useState<MatchProfile | null>(null);
   const [myPrefs, setMyPrefs] = useState<MatchPreferences | null>(null);
   const [matches, setMatches] = useState<CuratedMatch[]>([]);
+  const [swipes, setSwipes] = useState<UserSwipe[]>([]);
+  const [blocksOut, setBlocksOut] = useState<UserBlock[]>([]);
+  const [blocksIn, setBlocksIn] = useState<UserBlock[]>([]);
+  const [candidatePreview, setCandidatePreview] = useState<CandidatePreview | null>(null);
   const [activeTab, setActiveTab] = useState<'chat' | 'concierge' | 'feedback'>('chat');
 
   const [findingMatch, setFindingMatch] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [eligiblePoolCount, setEligiblePoolCount] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   // Chat state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -86,6 +116,28 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
   const [feedbackRating, setFeedbackRating] = useState(5);
   const [feedbackNotes, setFeedbackNotes] = useState('');
   const [feedbackSubmitted, setFeedbackSubmitted] = useState(false);
+
+  const blockedUserIds = useMemo(() => {
+    const ids = new Set<string>();
+    blocksOut.forEach((b) => ids.add(b.blockedId));
+    blocksIn.forEach((b) => ids.add(b.blockerId));
+    return ids;
+  }, [blocksOut, blocksIn]);
+
+  const swipedUserIds = useMemo(() => {
+    const ids = new Set<string>();
+    swipes.forEach((s) => ids.add(s.toUserId));
+    return ids;
+  }, [swipes]);
+
+  const matchedUserIds = useMemo(() => {
+    const ids = new Set<string>();
+    matches.forEach((m) => {
+      ids.add(m.userAId);
+      ids.add(m.userBId);
+    });
+    return ids;
+  }, [matches]);
 
   // Load user's own profile & preferences
   useEffect(() => {
@@ -117,14 +169,18 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
     };
   }, [uid]);
 
-  // Listen to user's matches
+  // Listen to user's matches, outgoing swipes, and bidirectional blocks
   useEffect(() => {
     if (!uid) return;
     const matchesQ = query(
       collection(db, 'matches'),
       where('participants', 'array-contains', uid),
     );
-    const unsub = onSnapshot(
+    const swipesQ = query(collection(db, 'swipes'), where('fromUserId', '==', uid));
+    const blocksOutQ = query(collection(db, 'blocks'), where('blockerId', '==', uid));
+    const blocksInQ = query(collection(db, 'blocks'), where('blockedId', '==', uid));
+
+    const unsubMatches = onSnapshot(
       matchesQ,
       (snap) => {
         const list = snap.docs
@@ -134,10 +190,40 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'matches'),
     );
-    return () => unsub();
+
+    const unsubSwipes = onSnapshot(
+      swipesQ,
+      (snap) => {
+        setSwipes(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<UserSwipe, 'id'>) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'swipes'),
+    );
+
+    const unsubBlocksOut = onSnapshot(
+      blocksOutQ,
+      (snap) => {
+        setBlocksOut(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<UserBlock, 'id'>) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'blocks'),
+    );
+
+    const unsubBlocksIn = onSnapshot(
+      blocksInQ,
+      (snap) => {
+        setBlocksIn(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<UserBlock, 'id'>) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'blocks'),
+    );
+
+    return () => {
+      unsubMatches();
+      unsubSwipes();
+      unsubBlocksOut();
+      unsubBlocksIn();
+    };
   }, [uid]);
 
-  // Keep live count of real onboarded members eligible for matching
+  // Keep live count of real onboarded members eligible under all deterministic rules
   useEffect(() => {
     if (!uid || !myProfile?.interviewCompleted) return;
     const poolQ = query(
@@ -149,22 +235,28 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
       poolQ,
       (snap) => {
         const pool = snap.docs.map((d) => d.data() as MatchProfile);
-        const seenIds = new Set<string>();
-        matches.forEach((m) => {
-          seenIds.add(m.userAId);
-          seenIds.add(m.userBId);
+        const ranked = filterAndRankCandidates(myProfile, myPrefs, pool, new Set(), {
+          blockedUserIds,
+          swipedUserIds,
+          matchedUserIds,
         });
-        const ranked = filterAndRankCandidates(myProfile, myPrefs, pool, seenIds);
         setEligiblePoolCount(ranked.length);
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'profiles'),
     );
     return () => unsub();
-  }, [uid, myProfile, myPrefs, matches]);
+  }, [uid, myProfile, myPrefs, blockedUserIds, swipedUserIds, matchedUserIds]);
 
-  const activeMatch = matches.find((m) => m.status !== 'passed') || null;
+  const activeMatch =
+    matches.find((m) => {
+      if (m.status === 'passed') return false;
+      const otherId = m.userAId === uid ? m.userBId : m.userAId;
+      return !blockedUserIds.has(otherId);
+    }) || null;
+
   const activeMatchId = activeMatch?.id || null;
   const isUserA = activeMatch ? activeMatch.userAId === uid : true;
+  const partnerId = activeMatch ? (isUserA ? activeMatch.userBId : activeMatch.userAId) : '';
   const partnerSnapshot: PartnerSnapshot | null = activeMatch
     ? isUserA
       ? activeMatch.partnerSnapshotB
@@ -224,8 +316,20 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
   const handleFindMatch = async () => {
     if (!myProfile) return;
     setError(null);
-    setFindingMatch(true);
+    setNotice(null);
 
+    if (!isEligibleAccount(myProfile)) {
+      setError(
+        'Your account is currently paused or ineligible for matching. Re-activate it in Preferences first.',
+      );
+      return;
+    }
+    if (myProfile.gender !== 'man' && myProfile.gender !== 'woman') {
+      setError('Update your profile gender to Male or Female in the Interview section to match.');
+      return;
+    }
+
+    setFindingMatch(true);
     try {
       const poolSnap = await runWithTokenRetry(() =>
         getDocs(
@@ -237,17 +341,34 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
         ),
       );
       const pool = poolSnap.docs.map((d) => d.data() as MatchProfile);
-      const seenIds = new Set<string>();
-      matches.forEach((m) => {
-        seenIds.add(m.userAId);
-        seenIds.add(m.userBId);
+      const initialShortlist = filterAndRankCandidates(myProfile, myPrefs, pool, new Set(), {
+        blockedUserIds,
+        swipedUserIds,
+        matchedUserIds,
       });
 
-      const shortlist = filterAndRankCandidates(myProfile, myPrefs, pool, seenIds);
+      // Also skip any candidate who has already swiped left (rejected) on the current user
+      const reverseChecks = await Promise.all(
+        initialShortlist.map(async (c) => {
+          try {
+            const revSnap = await getDoc(doc(db, 'swipes', `${c.userId}_${uid}`));
+            const revData = revSnap.exists() ? (revSnap.data() as UserSwipe) : null;
+            return revData?.direction === 'pass' ? null : c;
+          } catch {
+            return c;
+          }
+        }),
+      );
+
+      const shortlist = reverseChecks.filter(
+        (c): c is MatchProfile & { similarityScore: number } => c !== null,
+      );
       setEligiblePoolCount(shortlist.length);
+
       if (shortlist.length === 0) {
+        setCandidatePreview(null);
         setError(
-          'No eligible new members match your current preferences yet. Another verified member needs to finish their onboarding interview and fit your filters.',
+          'No eligible new members match all compatibility rules (Male ↔ Female, 18+, mutual age range, distance, active account, unblocked, unswiped) right now.',
         );
         return;
       }
@@ -298,10 +419,9 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
       const chosen =
         shortlist.find((c) => c.userId === ranked.selectedUserId) ?? shortlist[0];
 
-      const matchId = `match_${crypto.randomUUID().replace(/-/g, '')}`;
       const clampedScore = Number.isFinite(ranked.similarityScore)
         ? Math.max(-1, Math.min(1, ranked.similarityScore))
-        : 0;
+        : chosen.similarityScore;
       const safeRationale =
         String(ranked.rationale || '').trim().slice(0, 1500) ||
         'Shared values and aligned communication rhythms surfaced a strong match.';
@@ -310,51 +430,172 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
         .filter(Boolean)
         .slice(0, 6);
 
-      const clampAge = (val: number) =>
-        Number.isFinite(val) ? Math.min(99, Math.max(18, Math.round(val))) : 29;
-
-      await runWithTokenRetry(() =>
-        setDoc(doc(db, 'matches', matchId), {
-          userAId: uid,
-          userBId: chosen.userId,
-          participants: [uid, chosen.userId],
-          partnerSnapshotA: {
-            firstName: (myProfile.firstName || 'Member').trim().slice(0, 40),
-            age: clampAge(myProfile.age),
-            city: (myProfile.city || 'Local').trim().slice(0, 80),
-            occupation: (myProfile.occupation || 'Member').trim().slice(0, 80),
-            bioSummary: (myProfile.bioSummary || '').trim().slice(0, 1200),
-            coreValues: (myProfile.coreValues || []).slice(0, 10),
-          },
-          partnerSnapshotB: {
-            firstName: (chosen.firstName || 'Member').trim().slice(0, 40),
-            age: clampAge(chosen.age),
-            city: (chosen.city || 'Local').trim().slice(0, 80),
-            occupation: (chosen.occupation || 'Member').trim().slice(0, 80),
-            bioSummary: (chosen.bioSummary || '').trim().slice(0, 1200),
-            coreValues: (chosen.coreValues || []).slice(0, 10),
-          },
-          similarityScore: clampedScore,
-          rationale: safeRationale,
-          highlights: safeHighlights,
-          aAccepted: false,
-          bAccepted: false,
-          status: 'pending',
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        }),
-      );
+      setCandidatePreview({
+        candidate: chosen,
+        similarityScore: clampedScore,
+        rationale: safeRationale,
+        highlights: safeHighlights,
+      });
     } catch (err) {
       setError(
         formatFirestoreActionError(
           err,
-          OperationType.CREATE,
-          'matches',
-          'Unable to generate match.',
+          OperationType.GET,
+          'profiles',
+          'Unable to evaluate candidates right now.',
         ),
       );
     } finally {
       setFindingMatch(false);
+    }
+  };
+
+  const handleLikeCandidate = async () => {
+    if (!myProfile || !candidatePreview || actionBusy) return;
+    setActionBusy(true);
+    setError(null);
+    setNotice(null);
+
+    const { candidate, similarityScore, rationale, highlights } = candidatePreview;
+    const mySwipeId = `${uid}_${candidate.userId}`;
+    const reverseSwipeId = `${candidate.userId}_${uid}`;
+
+    try {
+      await runWithTokenRetry(() =>
+        setDoc(doc(db, 'swipes', mySwipeId), {
+          swipeId: mySwipeId,
+          fromUserId: uid,
+          toUserId: candidate.userId,
+          direction: 'like',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+
+      // Condition 5: Mutual likes required before creating a match
+      const reverseSnap = await runWithTokenRetry(() =>
+        getDoc(doc(db, 'swipes', reverseSwipeId)),
+      );
+      const reverseLiked =
+        reverseSnap.exists() && (reverseSnap.data() as UserSwipe).direction === 'like';
+
+      if (reverseLiked) {
+        const [userAId, userBId] = [uid, candidate.userId].sort();
+        const matchId = `match_${userAId}_${userBId}`;
+        const profileA = userAId === uid ? myProfile : candidate;
+        const profileB = userBId === uid ? myProfile : candidate;
+
+        await runWithTokenRetry(() =>
+          setDoc(doc(db, 'matches', matchId), {
+            userAId,
+            userBId,
+            participants: [userAId, userBId],
+            partnerSnapshotA: buildPartnerSnapshot(profileA),
+            partnerSnapshotB: buildPartnerSnapshot(profileB),
+            similarityScore,
+            rationale,
+            highlights,
+            aAccepted: true,
+            bAccepted: true,
+            status: 'mutual',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+        setNotice(`Mutual match created with ${candidate.firstName}. Private chat is now unlocked.`);
+      } else {
+        setNotice(
+          `You liked ${candidate.firstName}. A match will only be created if ${candidate.firstName} likes you back.`,
+        );
+      }
+      setCandidatePreview(null);
+    } catch (err) {
+      setError(
+        formatFirestoreActionError(
+          err,
+          OperationType.WRITE,
+          `swipes/${mySwipeId}`,
+          'Unable to save like right now.',
+        ),
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handlePassCandidate = async () => {
+    if (!candidatePreview || actionBusy) return;
+    setActionBusy(true);
+    setError(null);
+    setNotice(null);
+
+    const { candidate } = candidatePreview;
+    const mySwipeId = `${uid}_${candidate.userId}`;
+    try {
+      await runWithTokenRetry(() =>
+        setDoc(doc(db, 'swipes', mySwipeId), {
+          swipeId: mySwipeId,
+          fromUserId: uid,
+          toUserId: candidate.userId,
+          direction: 'pass',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        }),
+      );
+      setCandidatePreview(null);
+      setNotice(`Passed on ${candidate.firstName}. They won't be shown again.`);
+    } catch (err) {
+      setError(
+        formatFirestoreActionError(
+          err,
+          OperationType.WRITE,
+          `swipes/${mySwipeId}`,
+          'Unable to pass candidate right now.',
+        ),
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleBlockUser = async (targetUserId: string, existingMatchId?: string) => {
+    if (!targetUserId || actionBusy) return;
+    setActionBusy(true);
+    setError(null);
+    setNotice(null);
+
+    const blockId = `${uid}_${targetUserId}`;
+    try {
+      await runWithTokenRetry(async () => {
+        await setDoc(doc(db, 'blocks', blockId), {
+          blockId,
+          blockerId: uid,
+          blockedId: targetUserId,
+          reason: 'Blocked by user from matching view',
+          createdAt: serverTimestamp(),
+        });
+
+        if (existingMatchId) {
+          await updateDoc(doc(db, 'matches', existingMatchId), {
+            status: 'passed',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+
+      setCandidatePreview(null);
+      setNotice('User blocked. You will never be shown each other again.');
+    } catch (err) {
+      setError(
+        formatFirestoreActionError(
+          err,
+          OperationType.WRITE,
+          `blocks/${blockId}`,
+          'Unable to block user right now.',
+        ),
+      );
+    } finally {
+      setActionBusy(false);
     }
   };
 
@@ -545,14 +786,15 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
         <div className="mb-8 border-b-2 border-black pb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
           <div>
             <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
-              03 · One Curated Introduction at a Time
+              03 · Mutual Curated Matching
             </p>
             <h1 className="font-display text-4xl font-extrabold tracking-tighter text-black">
               Your Curated Match
             </h1>
           </div>
           <span className="px-4 py-1.5 bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black tabular-nums">
-            {matches.length} total introduction{matches.length === 1 ? '' : 's'}
+            {matches.filter((m) => m.status === 'mutual').length} mutual match
+            {matches.filter((m) => m.status === 'mutual').length === 1 ? '' : 'es'}
           </span>
         </div>
 
@@ -562,47 +804,154 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
           </div>
         )}
 
+        {notice && (
+          <div className="mb-6 p-4 rounded-xl bg-[#b7c6c2] border-2 border-black nb-shadow-sm text-xs font-bold text-black flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{notice}</span>
+          </div>
+        )}
+
         {!activeMatch ? (
-          <div className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden grid md:grid-cols-12">
-            <div className="md:col-span-5 bg-[#b7c6c2] border-b-2 md:border-b-0 md:border-r-2 border-black">
-              <img
-                src="/src/assets/images/match_courtyard_ambient_1795982461500.jpg"
-                alt="Sunlit plaster courtyard with terracotta planter"
-                referrerPolicy="no-referrer"
-                className="w-full h-full object-cover min-h-[260px]"
-              />
-            </div>
-            <div className="md:col-span-7 p-8 flex flex-col justify-center">
-              <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
-                Ready for Matching
-              </p>
-              <h2 className="font-display text-3xl font-extrabold tracking-tight text-black mb-3">
-                Run your compatibility search
-              </h2>
-              <p className="text-sm font-medium text-black/80 leading-relaxed mb-4">
-                We apply your hard filters first against real onboarded members, rank candidates
-                using your semantic trait vector, and ask our Groq compatibility editor to select the
-                single strongest match and write your introduction rationale.
-              </p>
-              {eligiblePoolCount !== null && (
-                <p className="mb-5 font-mono text-xs font-bold text-black/80 tabular-nums">
-                  {eligiblePoolCount === 0
-                    ? '0 compatible onboarded members available right now — waiting for another member to finish onboarding.'
-                    : `${eligiblePoolCount} compatible verified member${eligiblePoolCount === 1 ? '' : 's'} currently available`}
-                </p>
-              )}
-              <div>
+          candidatePreview ? (
+            <motion.div
+              initial={{ opacity: 0, y: 14 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+              className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl p-8"
+            >
+              <div className="flex flex-col md:flex-row md:items-start justify-between gap-6 pb-6 border-b-2 border-black">
+                <div>
+                  <p className="font-mono text-xs font-bold text-black/80 mb-2">
+                    <span>{candidatePreview.candidate.city}</span>
+                    <span aria-hidden="true"> · </span>
+                    <span className="tabular-nums">Age {candidatePreview.candidate.age}</span>
+                    <span aria-hidden="true"> · </span>
+                    <span>{candidatePreview.candidate.occupation || 'Member'}</span>
+                  </p>
+                  <h2 className="font-display text-4xl font-extrabold tracking-tight text-black">
+                    {candidatePreview.candidate.firstName}
+                  </h2>
+                </div>
+
                 <button
                   type="button"
-                  disabled={findingMatch}
-                  onClick={handleFindMatch}
-                  className="nb-btn-primary px-6 py-3 text-sm font-bold cursor-pointer"
+                  disabled={actionBusy}
+                  onClick={() => handleBlockUser(candidatePreview.candidate.userId)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer"
                 >
-                  {findingMatch ? 'Evaluating Compatibility...' : 'Find My Curated Match'}
+                  <Ban className="w-3.5 h-3.5" />
+                  <span>Block Profile</span>
                 </button>
               </div>
+
+              <div className="grid md:grid-cols-12 gap-8 pt-6">
+                <div className="md:col-span-7 space-y-5">
+                  <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
+                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                      Why You Could Match
+                    </p>
+                    <p className="text-base font-medium text-black leading-relaxed">
+                      {candidatePreview.rationale}
+                    </p>
+                  </div>
+
+                  <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
+                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                      About {candidatePreview.candidate.firstName}
+                    </p>
+                    <p className="text-sm font-medium text-black/85 leading-relaxed">
+                      {candidatePreview.candidate.bioSummary}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="md:col-span-5 space-y-5">
+                  <div className="bg-[#b7c6c2] border-2 border-black nb-shadow-sm rounded-xl p-5">
+                    <p className="font-mono text-xs font-bold uppercase text-black/75 mb-3">
+                      Alignment Notes
+                    </p>
+                    <ul className="space-y-2.5 text-sm font-bold text-black">
+                      {candidatePreview.highlights.map((h, i) => (
+                        <li key={i} className="leading-snug">
+                          0{i + 1}. {h}
+                        </li>
+                      ))}
+                    </ul>
+                    <p className="mt-4 pt-3 border-t-2 border-black text-xs font-bold text-black/85">
+                      Core values: {candidatePreview.candidate.coreValues.join(' · ')}
+                    </p>
+                  </div>
+
+                  <div className="flex gap-3">
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={handleLikeCandidate}
+                      className="nb-btn-primary flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold disabled:opacity-60 cursor-pointer"
+                    >
+                      <Heart className="w-4 h-4" />
+                      <span>Like (Swipe Right)</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={actionBusy}
+                      onClick={handlePassCandidate}
+                      className="nb-btn-secondary inline-flex items-center justify-center gap-1.5 px-4 py-3 text-sm font-bold disabled:opacity-60 cursor-pointer"
+                    >
+                      <X className="w-4 h-4" />
+                      <span>Pass</span>
+                    </button>
+                  </div>
+
+                  <p className="text-[11px] font-bold text-black/75">
+                    A match is only created when both members like each other. Passed and blocked
+                    profiles never appear again.
+                  </p>
+                </div>
+              </div>
+            </motion.div>
+          ) : (
+            <div className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden grid md:grid-cols-12">
+              <div className="md:col-span-5 bg-[#b7c6c2] border-b-2 md:border-b-0 md:border-r-2 border-black">
+                <img
+                  src="/src/assets/images/match_courtyard_ambient_1795982461500.jpg"
+                  alt="Sunlit plaster courtyard with terracotta planter"
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full object-cover min-h-[260px]"
+                />
+              </div>
+              <div className="md:col-span-7 p-8 flex flex-col justify-center">
+                <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                  Ready for Discovery
+                </p>
+                <h2 className="font-display text-3xl font-extrabold tracking-tight text-black mb-3">
+                  Run your compatibility search
+                </h2>
+                <p className="text-sm font-medium text-black/80 leading-relaxed mb-4">
+                  Every candidate passes 9 deterministic eligibility gates first (Male ↔ Female,
+                  18+, mutual age range, mutual distance, active account status, excluding blocked,
+                  swiped, and already matched profiles), then Groq ranks your strongest fit.
+                </p>
+                {eligiblePoolCount !== null && (
+                  <p className="mb-5 font-mono text-xs font-bold text-black/80 tabular-nums">
+                    {eligiblePoolCount === 0
+                      ? '0 eligible unswiped members match all filters right now.'
+                      : `${eligiblePoolCount} eligible verified member${eligiblePoolCount === 1 ? '' : 's'} currently available`}
+                  </p>
+                )}
+                <div>
+                  <button
+                    type="button"
+                    disabled={findingMatch}
+                    onClick={handleFindMatch}
+                    className="nb-btn-primary px-6 py-3 text-sm font-bold cursor-pointer"
+                  >
+                    {findingMatch ? 'Evaluating Compatibility...' : 'Find My Curated Match'}
+                  </button>
+                </div>
+              </div>
             </div>
-          </div>
+          )
         ) : (
           <div className="space-y-8">
             {/* Curated Match Reveal Card */}
@@ -626,15 +975,26 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
                   </h2>
                 </div>
 
-                <div className="px-4 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black tabular-nums">
-                  Status:{' '}
-                  <span>
-                    {activeMatch.status === 'mutual'
-                      ? 'Mutual Connection'
-                      : iHaveAccepted
-                        ? 'Waiting on Partner'
-                        : 'Awaiting Your Response'}
-                  </span>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="px-4 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black tabular-nums">
+                    Status:{' '}
+                    <span>
+                      {activeMatch.status === 'mutual'
+                        ? 'Mutual Connection'
+                        : iHaveAccepted
+                          ? 'Waiting on Partner'
+                          : 'Awaiting Your Response'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => handleBlockUser(partnerId, activeMatch.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer"
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    <span>Block</span>
+                  </button>
                 </div>
               </div>
 

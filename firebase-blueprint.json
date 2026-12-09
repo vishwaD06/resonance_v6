@@ -9,7 +9,7 @@
         "email": { "type": "string", "format": "email", "maxLength": 254 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "role": { "type": "string", "enum": ["member", "admin"] },
-        "status": { "type": "string", "enum": ["active", "paused"] },
+        "status": { "type": "string", "enum": ["active", "paused", "suspended"] },
         "sessionMinAuthTime": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -65,6 +65,12 @@
         "interviewCompleted": { "type": "boolean" },
         "activeForMatching": { "type": "boolean" },
         "isStarterPool": { "type": "boolean" },
+        "prefMinAge": { "type": "integer" },
+        "prefMaxAge": { "type": "integer" },
+        "maxDistanceKm": { "type": "integer" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "accountStatus": { "type": "string", "enum": ["active", "paused", "suspended"] },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -214,6 +220,33 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["circleId", "senderId", "senderName", "body", "kind", "createdAt"]
+    },
+    "UserSwipe": {
+      "title": "UserSwipe",
+      "description": "Directional swipe decision (like or pass) used to enforce mutual likes and suppress left-swiped profiles.",
+      "type": "object",
+      "properties": {
+        "swipeId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fromUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "toUserId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "direction": { "type": "string", "enum": ["like", "pass"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["swipeId", "fromUserId", "toUserId", "direction", "createdAt", "updatedAt"]
+    },
+    "UserBlock": {
+      "title": "UserBlock",
+      "description": "Bidirectional safety block between two users.",
+      "type": "object",
+      "properties": {
+        "blockId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "blockerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "blockedId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "maxLength": 240 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["blockId", "blockerId", "blockedId", "reason", "createdAt"]
     }
   },
   "firestore": {
@@ -268,6 +301,14 @@
     "/communityCircles/{circleId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/CommunityMessage" },
       "description": "Group messages and activity pings scoped to joined members of the parent circle."
+    },
+    "/swipes/{swipeId}": {
+      "schema": { "$ref": "#/entities/UserSwipe" },
+      "description": "Member swipe decisions (like or pass) used to enforce mutual likes and exclude rejected profiles."
+    },
+    "/blocks/{blockId}": {
+      "schema": { "$ref": "#/entities/UserBlock" },
+      "description": "User safety blocks preventing blocked profiles from appearing or matching."
     }
   }
 }

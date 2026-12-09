@@ -75,8 +75,10 @@ export function AdminOpsView() {
 
   const handleToggleProfileActive = async (p: MatchProfile) => {
     try {
+      const nextActive = !p.activeForMatching;
       await updateDoc(doc(db, 'profiles', p.userId), {
-        activeForMatching: !p.activeForMatching,
+        activeForMatching: nextActive,
+        accountStatus: nextActive ? 'active' : 'paused',
         updatedAt: serverTimestamp(),
       });
       await loadAll();

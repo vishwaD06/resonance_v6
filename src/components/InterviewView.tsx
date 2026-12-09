@@ -22,6 +22,7 @@ import {
   OperationType,
   runWithTokenRetry,
 } from '../lib/firestoreError';
+import { resolveCityCoordinates, roundCoordinate } from '../lib/location';
 import { GenderOption, InterviewTurn, MatchProfile, RelationshipIntent } from '../types';
 
 interface InterviewViewProps {
@@ -41,6 +42,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
   const [age, setAge] = useState<number>(29);
   const [gender, setGender] = useState<GenderOption>('woman');
   const [city, setCity] = useState('');
+  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [occupation, setOccupation] = useState('');
   const [relationshipIntent, setRelationshipIntent] = useState<RelationshipIntent>('long-term');
   const [basicsSaved, setBasicsSaved] = useState(false);
@@ -72,8 +74,11 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           setProfile(p);
           setFirstName(p.firstName);
           setAge(p.age);
-          setGender(p.gender);
+          setGender(p.gender === 'man' || p.gender === 'woman' ? p.gender : 'woman');
           setCity(p.city);
+          if (typeof p.lat === 'number' && typeof p.lng === 'number') {
+            setCoords({ lat: p.lat, lng: p.lng });
+          }
           setOccupation(p.occupation);
           setRelationshipIntent(p.relationshipIntent);
           setBasicsSaved(true);
@@ -170,6 +175,14 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
       return;
     }
 
+    const resolvedCoords = coords ?? resolveCityCoordinates(city);
+    const geoFields = resolvedCoords
+      ? {
+          lat: roundCoordinate(resolvedCoords.lat),
+          lng: roundCoordinate(resolvedCoords.lng),
+        }
+      : {};
+
     setSendingTurn(true);
     try {
       const profileRef = doc(db, 'profiles', uid);
@@ -192,6 +205,8 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             interviewCompleted: false,
             activeForMatching: false,
             isStarterPool: false,
+            accountStatus: userAccount?.status === 'suspended' ? 'suspended' : 'active',
+            ...geoFields,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -203,6 +218,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             city: city.trim().slice(0, 80),
             occupation: occupation.trim().slice(0, 80),
             relationshipIntent,
+            ...geoFields,
             updatedAt: serverTimestamp(),
           });
         }
@@ -318,6 +334,14 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
         ? extracted.embedding.filter((n) => typeof n === 'number' && Number.isFinite(n)).slice(0, 4096)
         : [];
 
+      const resolvedCoords = coords ?? resolveCityCoordinates(city);
+      const geoFields = resolvedCoords
+        ? {
+            lat: roundCoordinate(resolvedCoords.lat),
+            lng: roundCoordinate(resolvedCoords.lng),
+          }
+        : {};
+
       const updatedFields = {
         firstName: firstName.trim().slice(0, 40),
         age: safeAge,
@@ -331,7 +355,9 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
         coreValues: safeCoreValues,
         embedding: safeEmbedding,
         interviewCompleted: true,
-        activeForMatching: true,
+        activeForMatching: userAccount?.status !== 'paused' && userAccount?.status !== 'suspended',
+        accountStatus: userAccount?.status ?? 'active',
+        ...geoFields,
       };
 
       const profileRef = doc(db, 'profiles', uid);
@@ -597,9 +623,8 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
                   onChange={(e) => setGender(e.target.value as GenderOption)}
                   className="w-full px-3.5 py-2.5 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none"
                 >
-                  <option value="woman">Woman</option>
-                  <option value="man">Man</option>
-                  <option value="non-binary">Non-binary</option>
+                  <option value="woman">Female</option>
+                  <option value="man">Male</option>
                 </select>
               </div>
 
@@ -611,11 +636,38 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
                   id="int-city"
                   type="text"
                   value={city}
-                  onChange={(e) => setCity(e.target.value)}
-                  placeholder="San Francisco"
+                  onChange={(e) => {
+                    setCity(e.target.value);
+                    setCoords(null);
+                  }}
+                  placeholder="San Francisco or Pune"
                   required
                   className="w-full px-3.5 py-2.5 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
                 />
+                {typeof navigator !== 'undefined' && 'geolocation' in navigator && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.geolocation.getCurrentPosition(
+                        (pos) => {
+                          setCoords({
+                            lat: roundCoordinate(pos.coords.latitude),
+                            lng: roundCoordinate(pos.coords.longitude),
+                          });
+                        },
+                        () => {
+                          setError('Unable to read GPS location; city name matching will be used.');
+                        },
+                        { timeout: 8000 },
+                      );
+                    }}
+                    className="mt-1.5 text-[11px] font-bold underline text-black/80 cursor-pointer"
+                  >
+                    {coords
+                      ? `Location pin saved (${coords.lat}, ${coords.lng})`
+                      : 'Optional: Pin approximate city coordinates for distance filtering'}
+                  </button>
+                )}
               </div>
 
               <div>

@@ -1,0 +1,6 @@
+{
+  "summary":  "Implementation plan for Wavelength, an AI-driven editorial matchmaking web application built on Cloud SQL (PostgreSQL + pgvector), Firebase Authentication with email verification and secure session management, and server-side Gemini AI for adaptive onboarding interviews, embeddings, re-ranking, and match rationales. Includes UX flows, warm ivory/terracotta visual design tokens, architectural diagrams, and Cloud SQL + Firebase Auth decision gates.",
+  "updatedAt":  "2026-11-29T19:57:31.048487590Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

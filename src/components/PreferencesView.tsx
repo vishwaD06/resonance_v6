@@ -24,8 +24,8 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
   const [savedBanner, setSavedBanner] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const [minAgeInput, setMinAgeInput] = useState('25');
-  const [maxAgeInput, setMaxAgeInput] = useState('38');
+  const [minAgeInput, setMinAgeInput] = useState('18');
+  const [maxAgeInput, setMaxAgeInput] = useState('45');
   const [preferredGenders, setPreferredGenders] = useState<GenderOption[]>(['woman']);
   const [relationshipIntent, setRelationshipIntent] = useState<RelationshipIntent>('long-term');
   const [dealbreakersText, setDealbreakersText] = useState('');

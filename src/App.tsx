@@ -80,15 +80,32 @@ function ResonanceShell() {
       case 'preferences':
         return <PreferencesView onContinueToMatches={() => setRoute('match')} />;
       case 'match':
-        return <MatchView onGoToInterview={() => setRoute('interview')} />;
+        return (
+          <MatchView
+            onGoToInterview={() => setRoute('interview')}
+            onGoToPreferences={() => setRoute('preferences')}
+          />
+        );
       case 'community':
         return <CommunityView />;
       case 'security':
         return <SessionSecurityView />;
       case 'admin':
-        return isAdmin ? <AdminOpsView /> : <MatchView onGoToInterview={() => setRoute('interview')} />;
+        return isAdmin ? (
+          <AdminOpsView />
+        ) : (
+          <MatchView
+            onGoToInterview={() => setRoute('interview')}
+            onGoToPreferences={() => setRoute('preferences')}
+          />
+        );
       default:
-        return <MatchView onGoToInterview={() => setRoute('interview')} />;
+        return (
+          <MatchView
+            onGoToInterview={() => setRoute('interview')}
+            onGoToPreferences={() => setRoute('preferences')}
+          />
+        );
     }
   };
 

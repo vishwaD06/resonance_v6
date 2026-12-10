@@ -15,9 +15,11 @@ import {
 } from 'firebase/firestore';
 import {
   Ban,
+  Bell,
   CalendarCheck,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Heart,
   HeartHandshake,
@@ -46,10 +48,12 @@ import {
   PartnerSnapshot,
   UserBlock,
   UserSwipe,
+  WaitlistEntry,
 } from '../types';
 
 interface MatchViewProps {
   onGoToInterview: () => void;
+  onGoToPreferences?: () => void;
 }
 
 interface CandidatePreview {
@@ -80,7 +84,7 @@ function buildPartnerSnapshot(p: MatchProfile): PartnerSnapshot {
   };
 }
 
-export function MatchView({ onGoToInterview }: MatchViewProps) {
+export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps) {
   const { firebaseUser, getFreshToken } = useAuth();
   const uid = firebaseUser?.uid || '';
 
@@ -97,11 +101,26 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
   const [findingMatch, setFindingMatch] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
   const [eligiblePoolCount, setEligiblePoolCount] = useState<number | null>(null);
+  const [poolProfiles, setPoolProfiles] = useState<MatchProfile[]>([]);
+  const [poolBreakdown, setPoolBreakdown] = useState<{
+    oppositeGenderActive: number;
+    likedWaiting: number;
+    passedOrBlocked: number;
+    outsideMyAge: number;
+    outsideTheirAge: number;
+  } | null>(null);
   const [matchesLoaded, setMatchesLoaded] = useState(false);
-  const [onWaitlist, setOnWaitlist] = useState(false);
+  const [waitlistDoc, setWaitlistDoc] = useState<WaitlistEntry | null>(null);
+  const [leavingWaitlist, setLeavingWaitlist] = useState(false);
+  const [browserPerm, setBrowserPerm] = useState<NotificationPermission>(
+    typeof window !== 'undefined' && 'Notification' in window
+      ? window.Notification.permission
+      : 'denied',
+  );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const autoWaitlistedRef = React.useRef(false);
+  const onWaitlist = Boolean(waitlistDoc);
 
   // Chat state
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -150,21 +169,15 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
 
     async function loadMine() {
       try {
-        const [pSnap, prefSnap, wlSnap] = await runWithTokenRetry(() =>
+        const [pSnap, prefSnap] = await runWithTokenRetry(() =>
           Promise.all([
             getDoc(doc(db, 'profiles', uid)),
             getDoc(doc(db, 'preferences', uid)),
-            getDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => null),
           ]),
         );
         if (active) {
           setMyProfile(pSnap.exists() ? (pSnap.data() as MatchProfile) : null);
           setMyPrefs(prefSnap.exists() ? (prefSnap.data() as MatchPreferences) : null);
-          const alreadyWaiting = Boolean(
-            wlSnap && wlSnap.exists() && wlSnap.data()?.status !== 'matched',
-          );
-          setOnWaitlist(alreadyWaiting);
-          if (alreadyWaiting) autoWaitlistedRef.current = true;
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.GET, `profiles/${uid}`);
@@ -174,8 +187,26 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
     }
 
     void loadMine();
+
+    const unsubWaitlist = onSnapshot(
+      doc(db, 'waitlist', `wait_${uid}`),
+      (snap) => {
+        if (!active) return;
+        if (snap.exists()) {
+          const data = snap.data() as Omit<WaitlistEntry, 'id'>;
+          const activeEntry = data.status === 'matched' ? null : { id: snap.id, ...data };
+          setWaitlistDoc(activeEntry);
+          if (activeEntry) autoWaitlistedRef.current = true;
+        } else {
+          setWaitlistDoc(null);
+        }
+      },
+      (err) => handleFirestoreError(err, OperationType.GET, `waitlist/wait_${uid}`),
+    );
+
     return () => {
       active = false;
+      unsubWaitlist();
     };
   }, [uid]);
 
@@ -246,17 +277,83 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
       poolQ,
       (snap) => {
         const pool = snap.docs.map((d) => d.data() as MatchProfile);
+        setPoolProfiles(pool);
         const ranked = filterAndRankCandidates(myProfile, myPrefs, pool, new Set(), {
           blockedUserIds,
           swipedUserIds,
           matchedUserIds,
         });
         setEligiblePoolCount(ranked.length);
+
+        const myMinAge = Math.max(18, myPrefs?.minAge ?? myProfile.prefMinAge ?? 18);
+        const myMaxAge = Math.min(99, myPrefs?.maxAge ?? myProfile.prefMaxAge ?? 99);
+        const likedIds = new Set(swipes.filter((s) => s.direction === 'like').map((s) => s.toUserId));
+
+        let oppositeGenderActive = 0;
+        let likedWaiting = 0;
+        let passedOrBlocked = 0;
+        let outsideMyAge = 0;
+        let outsideTheirAge = 0;
+
+        for (const cand of pool) {
+          if (cand.userId === uid || !isEligibleAccount(cand)) continue;
+          const isOpp =
+            (myProfile.gender === 'man' && cand.gender === 'woman') ||
+            (myProfile.gender === 'woman' && cand.gender === 'man');
+          if (!isOpp) continue;
+          oppositeGenderActive += 1;
+          if (matchedUserIds.has(cand.userId)) continue;
+          if (blockedUserIds.has(cand.userId)) {
+            passedOrBlocked += 1;
+            continue;
+          }
+          if (likedIds.has(cand.userId)) {
+            likedWaiting += 1;
+            continue;
+          }
+          if (swipedUserIds.has(cand.userId)) {
+            passedOrBlocked += 1;
+            continue;
+          }
+          if (cand.age < myMinAge || cand.age > myMaxAge) {
+            outsideMyAge += 1;
+            continue;
+          }
+          const cMin = Math.max(18, cand.prefMinAge ?? 18);
+          const cMax = Math.min(99, cand.prefMaxAge ?? 99);
+          if (myProfile.age < cMin || myProfile.age > cMax) {
+            outsideTheirAge += 1;
+          }
+        }
+
+        setPoolBreakdown({
+          oppositeGenderActive,
+          likedWaiting,
+          passedOrBlocked,
+          outsideMyAge,
+          outsideTheirAge,
+        });
       },
       (err) => handleFirestoreError(err, OperationType.LIST, 'profiles'),
     );
     return () => unsub();
-  }, [uid, myProfile, myPrefs, blockedUserIds, swipedUserIds, matchedUserIds]);
+  }, [uid, myProfile, myPrefs, blockedUserIds, swipedUserIds, matchedUserIds, swipes]);
+
+  const pendingLikedEntries = useMemo(() => {
+    const profileMap = new Map(poolProfiles.map((p) => [p.userId, p]));
+    return swipes
+      .filter(
+        (s) =>
+          s.direction === 'like' &&
+          !matchedUserIds.has(s.toUserId) &&
+          !blockedUserIds.has(s.toUserId),
+      )
+      .sort((a, b) => toMs(b.updatedAt) - toMs(a.updatedAt))
+      .map((swipe) => ({
+        swipe,
+        profile: profileMap.get(swipe.toUserId) || null,
+      }));
+  }, [swipes, poolProfiles, matchedUserIds, blockedUserIds]);
 
   const activeMatch =
     matches.find((m) => {
@@ -298,7 +395,6 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
             createdAt: serverTimestamp(),
           }),
         );
-        setOnWaitlist(true);
         autoWaitlistedRef.current = true;
         return true;
       } catch {
@@ -575,7 +671,7 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
           }),
         );
         await deleteDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => {});
-        setOnWaitlist(false);
+        setWaitlistDoc(null);
         setNotice(`Mutual match created with ${candidate.firstName}. Private chat is now unlocked.`);
       } else {
         setNotice(
@@ -625,6 +721,33 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
           OperationType.WRITE,
           `swipes/${mySwipeId}`,
           'Unable to pass candidate right now.',
+        ),
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleWithdrawLike = async (swipe: UserSwipe, labelName: string) => {
+    if (actionBusy) return;
+    setActionBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await runWithTokenRetry(() =>
+        updateDoc(doc(db, 'swipes', swipe.swipeId), {
+          direction: 'pass',
+          updatedAt: serverTimestamp(),
+        }),
+      );
+      setNotice(`Removed ${labelName} from your Likes Sent.`);
+    } catch (err) {
+      setError(
+        formatFirestoreActionError(
+          err,
+          OperationType.UPDATE,
+          `swipes/${swipe.swipeId}`,
+          'Unable to update swipe status right now.',
         ),
       );
     } finally {
@@ -992,46 +1115,158 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
               </div>
             </motion.div>
           ) : (
-            <div className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden grid md:grid-cols-12">
-              <div className="md:col-span-5 bg-[#b7c6c2] border-b-2 md:border-b-0 md:border-r-2 border-black">
-                <img
-                  src="/src/assets/images/match_courtyard_ambient_1795982461500.jpg"
-                  alt="Sunlit plaster courtyard with terracotta planter"
-                  referrerPolicy="no-referrer"
-                  className="w-full h-full object-cover min-h-[260px]"
-                />
-              </div>
-              <div className="md:col-span-7 p-8 flex flex-col justify-center">
-                <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
-                  Ready for Discovery
-                </p>
-                <h2 className="font-display text-3xl font-extrabold tracking-tight text-black mb-3">
-                  Run your compatibility search
-                </h2>
-                <p className="text-sm font-medium text-black/80 leading-relaxed mb-4">
-                  Every candidate passes 8 deterministic eligibility gates first (Male ↔ Female,
-                  18+, mutual age range, active account status, excluding blocked, swiped, and
-                  already matched profiles), then Groq ranks your strongest fit. If no match is
-                  available yet, your profile automatically moves to the Waiting List.
-                </p>
-                {eligiblePoolCount !== null && (
-                  <p className="mb-5 font-mono text-xs font-bold text-black/80 tabular-nums">
-                    {eligiblePoolCount === 0
-                      ? onWaitlist
-                        ? '0 eligible matches right now — your profile is queued on the Waiting List.'
-                        : '0 eligible unswiped members match all filters right now.'
-                      : `${eligiblePoolCount} eligible verified member${eligiblePoolCount === 1 ? '' : 's'} currently available`}
+            <div className="space-y-6">
+              {onWaitlist && waitlistDoc && (
+                <div
+                  className={`border-2 border-black nb-shadow-sm rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-5 ${
+                    eligiblePoolCount && eligiblePoolCount > 0 ? 'bg-[#ffe17c]' : 'bg-[#b7c6c2]'
+                  }`}
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Clock className="w-4 h-4 text-black shrink-0" />
+                      <span className="font-mono text-xs font-bold uppercase text-black">
+                        {eligiblePoolCount && eligiblePoolCount > 0
+                          ? 'Waiting List · Compatible Match Ready!'
+                          : 'Waiting List Status · Active'}
+                      </span>
+                    </div>
+                    <p className="text-sm font-extrabold text-black">
+                      {waitlistDoc.name} · {waitlistDoc.city}
+                    </p>
+                    <p className="text-xs font-medium text-black/80 max-w-2xl leading-relaxed">
+                      {eligiblePoolCount && eligiblePoolCount > 0
+                        ? `${eligiblePoolCount} eligible member${eligiblePoolCount === 1 ? '' : 's'} now match your filters. Click Find My Curated Match below to review your introduction.`
+                        : 'No compatible match is available right now. Whenever a matching member joins or likes you back, you will be alerted in the top Notification Bell and here on Matches.'}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                    {typeof window !== 'undefined' &&
+                      'Notification' in window &&
+                      browserPerm !== 'granted' && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const perm = await window.Notification.requestPermission();
+                            setBrowserPerm(perm);
+                          }}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-black text-[#ffe17c] border-2 border-black rounded-xl text-xs font-bold cursor-pointer"
+                        >
+                          <Bell className="w-3.5 h-3.5" />
+                          <span>Enable Browser Alerts</span>
+                        </button>
+                      )}
+                    {browserPerm === 'granted' && (
+                      <span className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border-2 border-black rounded-xl text-xs font-bold text-[#1E6B4B]">
+                        <Bell className="w-3.5 h-3.5" />
+                        <span>Browser Alerts On</span>
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      disabled={leavingWaitlist}
+                      onClick={async () => {
+                        setLeavingWaitlist(true);
+                        try {
+                          await deleteDoc(doc(db, 'waitlist', `wait_${uid}`));
+                          setWaitlistDoc(null);
+                          setNotice('Removed your profile from the Waiting List.');
+                        } catch (err) {
+                          setError(
+                            formatFirestoreActionError(
+                              err,
+                              OperationType.DELETE,
+                              `waitlist/wait_${uid}`,
+                              'Unable to leave Waiting List right now.',
+                            ),
+                          );
+                        } finally {
+                          setLeavingWaitlist(false);
+                        }
+                      }}
+                      className="px-3.5 py-2 bg-white border-2 border-black rounded-xl text-xs font-bold text-black hover:bg-black hover:text-white transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      {leavingWaitlist ? 'Removing...' : 'Leave Waiting List'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden grid md:grid-cols-12">
+                <div className="md:col-span-5 bg-[#b7c6c2] border-b-2 md:border-b-0 md:border-r-2 border-black">
+                  <img
+                    src="/src/assets/images/match_courtyard_ambient_1795982461500.jpg"
+                    alt="Sunlit plaster courtyard with terracotta planter"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-full object-cover min-h-[260px]"
+                  />
+                </div>
+                <div className="md:col-span-7 p-8 flex flex-col justify-center">
+                  <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                    Ready for Discovery
                   </p>
-                )}
-                <div>
-                  <button
-                    type="button"
-                    disabled={findingMatch}
-                    onClick={handleFindMatch}
-                    className="nb-btn-primary px-6 py-3 text-sm font-bold cursor-pointer"
-                  >
-                    {findingMatch ? 'Evaluating Compatibility...' : 'Find My Curated Match'}
-                  </button>
+                  <h2 className="font-display text-3xl font-extrabold tracking-tight text-black mb-3">
+                    Run your compatibility search
+                  </h2>
+                  <p className="text-sm font-medium text-black/80 leading-relaxed mb-4">
+                    Every candidate passes 8 deterministic eligibility gates first (Male ↔ Female,
+                    18+, mutual age range, active account status, excluding blocked, swiped, and
+                    already matched profiles), then Groq ranks your strongest fit. If no match is
+                    available yet, your profile automatically moves to the Waiting List.
+                  </p>
+                  {eligiblePoolCount !== null && (
+                    <div className="mb-5 space-y-2.5">
+                      <p className="font-mono text-xs font-bold text-black/80 tabular-nums">
+                        {eligiblePoolCount === 0
+                          ? onWaitlist
+                            ? '0 new unswiped matches right now — your profile is queued on the Waiting List.'
+                            : '0 eligible unswiped members match all filters right now.'
+                          : `${eligiblePoolCount} eligible verified member${eligiblePoolCount === 1 ? '' : 's'} currently available`}
+                      </p>
+
+                      {eligiblePoolCount === 0 && poolBreakdown && (
+                        <div className="p-3.5 rounded-xl bg-white border-2 border-black text-xs space-y-1.5">
+                          <p className="font-bold text-black">
+                            Active profile: {myProfile.firstName} (Age {myProfile.age},{' '}
+                            {myProfile.gender === 'man' ? 'Male' : 'Female'}) · Your age filter:{' '}
+                            {Math.max(18, myPrefs?.minAge ?? myProfile.prefMinAge ?? 18)}–
+                            {Math.min(99, myPrefs?.maxAge ?? myProfile.prefMaxAge ?? 99)}
+                          </p>
+                          <p className="font-medium text-black/80">
+                            {poolBreakdown.likedWaiting > 0
+                              ? `${poolBreakdown.likedWaiting} Like${poolBreakdown.likedWaiting === 1 ? '' : 's'} already sent — awaiting their like back to unlock chat.`
+                              : poolBreakdown.outsideMyAge > 0
+                                ? `${poolBreakdown.outsideMyAge} active member${poolBreakdown.outsideMyAge === 1 ? '' : 's'} outside your selected age range.`
+                                : poolBreakdown.outsideTheirAge > 0
+                                  ? `${poolBreakdown.outsideTheirAge} active member${poolBreakdown.outsideTheirAge === 1 ? '' : 's'} have an age range that excludes age ${myProfile.age}.`
+                                  : poolBreakdown.passedOrBlocked > 0
+                                    ? `${poolBreakdown.passedOrBlocked} profile${poolBreakdown.passedOrBlocked === 1 ? '' : 's'} already passed or blocked.`
+                                    : `${poolBreakdown.oppositeGenderActive} opposite-gender active profiles in pool right now.`}
+                          </p>
+                          {onGoToPreferences && poolBreakdown.outsideMyAge > 0 && (
+                            <button
+                              type="button"
+                              onClick={onGoToPreferences}
+                              className="inline-block font-bold underline text-black cursor-pointer pt-0.5"
+                            >
+                              Adjust Age Range in Preferences
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  <div>
+                    <button
+                      type="button"
+                      disabled={findingMatch}
+                      onClick={handleFindMatch}
+                      className="nb-btn-primary px-6 py-3 text-sm font-bold cursor-pointer"
+                    >
+                      {findingMatch ? 'Evaluating Compatibility...' : 'Find My Curated Match'}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1447,6 +1682,97 @@ export function MatchView({ onGoToInterview }: MatchViewProps) {
               </div>
             )}
           </div>
+        )}
+
+        {pendingLikedEntries.length > 0 && (
+          <section className="mt-10 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t-2 border-black pt-8">
+              <div>
+                <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1">
+                  Pending Mutual Confirmation
+                </p>
+                <h2 className="font-display text-2xl font-extrabold tracking-tight text-black">
+                  Profiles You Liked ({pendingLikedEntries.length})
+                </h2>
+              </div>
+              <span className="px-3.5 py-1.5 bg-[#b7c6c2] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black">
+                Waiting for Mutual Like
+              </span>
+            </div>
+
+            <div className="grid md:grid-cols-2 gap-5">
+              {pendingLikedEntries.map(({ swipe, profile }) => {
+                const displayName = profile?.firstName || 'Verified Member';
+                return (
+                  <div
+                    key={swipe.swipeId}
+                    className="bg-white border-2 border-black nb-shadow-sm rounded-2xl p-6 flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b-2 border-black/15">
+                        <div>
+                          <p className="font-mono text-xs font-bold text-black/70">
+                            {profile
+                              ? `${profile.city} · Age ${profile.age}${profile.occupation ? ` · ${profile.occupation}` : ''}`
+                              : 'Account paused or temporarily hidden'}
+                          </p>
+                          <h3 className="font-display text-2xl font-extrabold text-black mt-0.5">
+                            {displayName}
+                          </h3>
+                        </div>
+                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#ffe17c] border-2 border-black rounded-lg text-[11px] font-mono font-bold text-black">
+                          <Heart className="w-3 h-3 fill-black" />
+                          <span>Liked · Awaiting Match</span>
+                        </span>
+                      </div>
+
+                      {profile ? (
+                        <>
+                          <p className="text-sm font-medium text-black/85 leading-relaxed">
+                            {profile.bioSummary}
+                          </p>
+                          {profile.coreValues.length > 0 && (
+                            <p className="text-xs font-bold text-black/75">
+                              Core values: {profile.coreValues.join(' · ')}
+                            </p>
+                          )}
+                        </>
+                      ) : (
+                        <p className="text-xs font-medium text-black/70 leading-relaxed">
+                          This member is currently paused. If they reactivate and like you back,
+                          your mutual match will unlock automatically.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t-2 border-black/15">
+                      <span className="text-[11px] font-bold text-black/65">
+                        Chat unlocks automatically when {displayName} likes you back.
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => handleWithdrawLike(swipe, displayName)}
+                          className="px-3 py-1.5 bg-white border-2 border-black rounded-lg text-xs font-bold text-black hover:bg-[#ffe17c] transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          Remove Like
+                        </button>
+                        <button
+                          type="button"
+                          disabled={actionBusy}
+                          onClick={() => handleBlockUser(swipe.toUserId)}
+                          className="px-3 py-1.5 bg-white border-2 border-black rounded-lg text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer disabled:opacity-50"
+                        >
+                          Block
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
         )}
       </div>
     </div>

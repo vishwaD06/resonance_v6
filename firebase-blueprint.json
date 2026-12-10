@@ -65,6 +65,7 @@
         "interviewCompleted": { "type": "boolean" },
         "activeForMatching": { "type": "boolean" },
         "isStarterPool": { "type": "boolean" },
+        "photoUrl": { "type": "string", "maxLength": 160000 },
         "prefMinAge": { "type": "integer" },
         "prefMaxAge": { "type": "integer" },
         "maxDistanceKm": { "type": "integer" },

@@ -53,6 +53,7 @@ export interface MatchProfile {
   interviewCompleted: boolean;
   activeForMatching: boolean;
   isStarterPool: boolean;
+  photoUrl?: string;
   prefMinAge?: number;
   prefMaxAge?: number;
   maxDistanceKm?: number;
@@ -100,6 +101,7 @@ export interface PartnerSnapshot {
   occupation: string;
   bioSummary: string;
   coreValues: string[];
+  photoUrl?: string;
 }
 
 export interface CuratedMatch {

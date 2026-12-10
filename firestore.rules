@@ -89,9 +89,18 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidProfilePhotoUrl(val) {
+      return val is string
+        && val.size() <= 160000
+        && (
+          val == ''
+          || val.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$')
+        );
+    }
+
     function isValidMatchProfile(data, userId) {
       return data.keys().hasAll(['userId', 'firstName', 'age', 'gender', 'city', 'occupation', 'bioSummary', 'communicationStyle', 'lifestyleRhythm', 'relationshipIntent', 'coreValues', 'embedding', 'interviewCompleted', 'activeForMatching', 'isStarterPool', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'firstName', 'age', 'gender', 'city', 'occupation', 'bioSummary', 'communicationStyle', 'lifestyleRhythm', 'relationshipIntent', 'coreValues', 'embedding', 'interviewCompleted', 'activeForMatching', 'isStarterPool', 'prefMinAge', 'prefMaxAge', 'maxDistanceKm', 'lat', 'lng', 'accountStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'firstName', 'age', 'gender', 'city', 'occupation', 'bioSummary', 'communicationStyle', 'lifestyleRhythm', 'relationshipIntent', 'coreValues', 'embedding', 'interviewCompleted', 'activeForMatching', 'isStarterPool', 'photoUrl', 'prefMinAge', 'prefMaxAge', 'maxDistanceKm', 'lat', 'lng', 'accountStatus', 'createdAt', 'updatedAt'])
         && data.userId is string && data.userId == userId && isValidId(data.userId)
         && data.firstName is string && data.firstName.size() >= 1 && data.firstName.size() <= 40
         && data.age is int && data.age >= 18 && data.age <= 99
@@ -109,6 +118,7 @@ service cloud.firestore {
         && data.interviewCompleted is bool
         && data.activeForMatching is bool
         && data.isStarterPool is bool
+        && (!('photoUrl' in data) || isValidProfilePhotoUrl(data.photoUrl))
         && (!('prefMinAge' in data) || (data.prefMinAge is int && data.prefMinAge >= 18 && data.prefMinAge <= 99))
         && (!('prefMaxAge' in data) || (data.prefMaxAge is int && data.prefMaxAge >= 18 && data.prefMaxAge <= 99 && (!('prefMinAge' in data) || data.prefMaxAge >= data.prefMinAge)))
         && (!('maxDistanceKm' in data) || (data.maxDistanceKm is int && data.maxDistanceKm >= 5 && data.maxDistanceKm <= 5000))
@@ -137,13 +147,14 @@ service cloud.firestore {
     function isValidPartnerSnapshot(snap) {
       return snap is map
         && snap.keys().hasAll(['firstName', 'age', 'city', 'occupation', 'bioSummary', 'coreValues'])
-        && snap.keys().hasOnly(['firstName', 'age', 'city', 'occupation', 'bioSummary', 'coreValues'])
+        && snap.keys().hasOnly(['firstName', 'age', 'city', 'occupation', 'bioSummary', 'coreValues', 'photoUrl'])
         && snap.firstName is string && snap.firstName.size() <= 40
         && snap.age is int && snap.age >= 18 && snap.age <= 99
         && snap.city is string && snap.city.size() <= 80
         && snap.occupation is string && snap.occupation.size() <= 80
         && snap.bioSummary is string && snap.bioSummary.size() <= 1200
-        && snap.coreValues is list && snap.coreValues.size() <= 10;
+        && snap.coreValues is list && snap.coreValues.size() <= 10
+        && (!('photoUrl' in snap) || isValidProfilePhotoUrl(snap.photoUrl));
     }
 
     function isValidCuratedMatch(data) {
@@ -416,7 +427,8 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && isVerifiedOwner(userId)
         && incoming().isStarterPool == false
-        && (!('accountStatus' in incoming()) || incoming().accountStatus in ['active', 'paused']);
+        && (!('accountStatus' in incoming()) || incoming().accountStatus in ['active', 'paused'])
+        && (incoming().interviewCompleted == false || ('photoUrl' in incoming() && incoming().photoUrl.size() > 0));
       allow update: if isValidId(userId)
         && isValidMatchProfile(incoming(), userId)
         && incoming().userId == existing().userId
@@ -427,7 +439,9 @@ service cloud.firestore {
             && incoming().isStarterPool == existing().isStarterPool
             && (!('accountStatus' in existing()) || existing().accountStatus != 'suspended')
             && (!('accountStatus' in incoming()) || incoming().accountStatus in ['active', 'paused'])
-            && incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'age', 'gender', 'city', 'occupation', 'bioSummary', 'communicationStyle', 'lifestyleRhythm', 'relationshipIntent', 'coreValues', 'embedding', 'interviewCompleted', 'activeForMatching', 'prefMinAge', 'prefMaxAge', 'maxDistanceKm', 'lat', 'lng', 'accountStatus', 'updatedAt']))
+            && (!(incoming().interviewCompleted == true && existing().interviewCompleted == false) || ('photoUrl' in incoming() && incoming().photoUrl.size() > 0))
+            && (!(incoming().interviewCompleted == true && 'photoUrl' in incoming()) || incoming().photoUrl.size() > 0)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'age', 'gender', 'city', 'occupation', 'bioSummary', 'communicationStyle', 'lifestyleRhythm', 'relationshipIntent', 'coreValues', 'embedding', 'interviewCompleted', 'activeForMatching', 'photoUrl', 'prefMinAge', 'prefMaxAge', 'maxDistanceKm', 'lat', 'lng', 'accountStatus', 'updatedAt']))
           || isAdmin()
         );
     }

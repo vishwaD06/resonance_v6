@@ -17,6 +17,7 @@ import {
   Ban,
   Bell,
   CalendarCheck,
+  Camera,
   Check,
   CheckCircle2,
   Clock,
@@ -38,7 +39,9 @@ import {
   OperationType,
   runWithTokenRetry,
 } from '../lib/firestoreError';
+import { compressProfilePhoto, isValidProfilePhotoDataUrl } from '../lib/imageUpload';
 import { filterAndRankCandidates, isEligibleAccount } from '../lib/matchingMath';
+import { ProfileAvatar } from './ProfileAvatar';
 import {
   ChatMessage,
   ConciergeRequest,
@@ -81,6 +84,7 @@ function buildPartnerSnapshot(p: MatchProfile): PartnerSnapshot {
     occupation: (p.occupation || 'Member').trim().slice(0, 80),
     bioSummary: (p.bioSummary || '').trim().slice(0, 1200),
     coreValues: (p.coreValues || []).slice(0, 10),
+    ...(p.photoUrl ? { photoUrl: p.photoUrl } : {}),
   };
 }
 
@@ -119,6 +123,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
   );
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [uploadingPhoto, setUploadingPhoto] = useState(false);
   const autoWaitlistedRef = React.useRef(false);
   const onWaitlist = Boolean(waitlistDoc);
 
@@ -370,11 +375,46 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
       ? activeMatch.partnerSnapshotB
       : activeMatch.partnerSnapshotA
     : null;
+  const partnerPhotoUrl =
+    poolProfiles.find((p) => p.userId === partnerId)?.photoUrl || partnerSnapshot?.photoUrl;
   const iHaveAccepted = activeMatch
     ? isUserA
       ? activeMatch.aAccepted
       : activeMatch.bAccepted
     : false;
+
+  const handleUploadMyPhoto = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !uid) return;
+    setError(null);
+    setNotice(null);
+    setUploadingPhoto(true);
+    try {
+      const compressed = await compressProfilePhoto(file);
+      await runWithTokenRetry(() =>
+        updateDoc(doc(db, 'profiles', uid), {
+          photoUrl: compressed,
+          updatedAt: serverTimestamp(),
+        }),
+      );
+      setMyProfile((prev) => (prev ? { ...prev, photoUrl: compressed } : prev));
+      setNotice('Dating profile photo added! Matches can now see your portrait when matching.');
+    } catch (err) {
+      setError(
+        err instanceof Error && !('code' in err)
+          ? err.message
+          : formatFirestoreActionError(
+              err,
+              OperationType.UPDATE,
+              `profiles/${uid}`,
+              'Unable to save profile photo right now.',
+            ),
+      );
+    } finally {
+      setUploadingPhoto(false);
+    }
+  };
 
   const queueProfileToWaitlist = React.useCallback(
     async (profile: MatchProfile): Promise<boolean> => {
@@ -977,6 +1017,53 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     );
   }
 
+  if (!isValidProfilePhotoDataUrl(myProfile.photoUrl)) {
+    return (
+      <div className="min-h-[calc(100vh-5rem)] bg-white py-16 px-6">
+        <div className="max-w-3xl mx-auto bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl p-8">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-6 mb-6">
+            <ProfileAvatar
+              name={myProfile.firstName}
+              photoUrl={myProfile.photoUrl}
+              sizeClass="w-24 h-24"
+              textClass="text-3xl"
+            />
+            <div>
+              <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1.5">
+                Profile Picture Required
+              </p>
+              <h1 className="font-display text-3xl font-extrabold tracking-tight text-black mb-2">
+                Add a dating profile photo to unlock matches
+              </h1>
+              <p className="text-sm font-medium text-black/80 leading-relaxed">
+                A profile picture is mandatory to complete your dating profile and view matches.
+                It is visible only in 1-to-1 matching and never appears in Community Circles.
+              </p>
+            </div>
+          </div>
+
+          {error && (
+            <div className="mb-5 p-3.5 rounded-xl bg-white border-2 border-black text-xs font-bold text-[#B91C1C]">
+              {error}
+            </div>
+          )}
+
+          <label className="nb-btn-primary inline-flex items-center justify-center gap-2 px-6 py-3 text-sm font-bold cursor-pointer">
+            <Camera className="w-4 h-4" />
+            <span>{uploadingPhoto ? 'Compressing & Saving...' : 'Upload Required Profile Photo'}</span>
+            <input
+              type="file"
+              accept="image/*"
+              disabled={uploadingPhoto}
+              onChange={handleUploadMyPhoto}
+              className="sr-only"
+            />
+          </label>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-[calc(100vh-5rem)] bg-white py-12 px-6">
       <div className="max-w-5xl mx-auto">
@@ -1024,24 +1111,37 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
               className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl p-8"
             >
               <div className="flex flex-col md:flex-row md:items-start justify-between gap-6 pb-6 border-b-2 border-black">
-                <div>
-                  <p className="font-mono text-xs font-bold text-black/80 mb-2">
-                    <span>{candidatePreview.candidate.city}</span>
-                    <span aria-hidden="true"> · </span>
-                    <span className="tabular-nums">Age {candidatePreview.candidate.age}</span>
-                    <span aria-hidden="true"> · </span>
-                    <span>{candidatePreview.candidate.occupation || 'Member'}</span>
-                  </p>
-                  <h2 className="font-display text-4xl font-extrabold tracking-tight text-black">
-                    {candidatePreview.candidate.firstName}
-                  </h2>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                  <ProfileAvatar
+                    name={candidatePreview.candidate.firstName}
+                    photoUrl={candidatePreview.candidate.photoUrl}
+                    sizeClass="w-28 h-28 sm:w-32 sm:h-32"
+                    textClass="text-4xl"
+                  />
+                  <div>
+                    <p className="font-mono text-xs font-bold text-black/80 mb-2">
+                      <span>{candidatePreview.candidate.city}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span className="tabular-nums">Age {candidatePreview.candidate.age}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span>{candidatePreview.candidate.occupation || 'Member'}</span>
+                    </p>
+                    <h2 className="font-display text-4xl font-extrabold tracking-tight text-black">
+                      {candidatePreview.candidate.firstName}
+                    </h2>
+                    {!candidatePreview.candidate.photoUrl && (
+                      <p className="text-[11px] font-mono font-bold text-black/70 mt-1.5">
+                        Member has not uploaded a photo yet
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <button
                   type="button"
                   disabled={actionBusy}
                   onClick={() => handleBlockUser(candidatePreview.candidate.userId)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer self-start"
                 >
                   <Ban className="w-3.5 h-3.5" />
                   <span>Block Profile</span>
@@ -1281,17 +1381,25 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
               className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl p-8"
             >
               <div className="flex flex-col md:flex-row md:items-start justify-between gap-6 pb-6 border-b-2 border-black">
-                <div>
-                  <p className="font-mono text-xs font-bold text-black/80 mb-2">
-                    <span>{partnerSnapshot?.city}</span>
-                    <span aria-hidden="true"> · </span>
-                    <span className="tabular-nums">Age {partnerSnapshot?.age}</span>
-                    <span aria-hidden="true"> · </span>
-                    <span>{partnerSnapshot?.occupation}</span>
-                  </p>
-                  <h2 className="font-display text-4xl font-extrabold tracking-tight text-black">
-                    Meet {partnerSnapshot?.firstName}
-                  </h2>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                  <ProfileAvatar
+                    name={partnerSnapshot?.firstName}
+                    photoUrl={partnerPhotoUrl}
+                    sizeClass="w-28 h-28 sm:w-32 sm:h-32"
+                    textClass="text-4xl"
+                  />
+                  <div>
+                    <p className="font-mono text-xs font-bold text-black/80 mb-2">
+                      <span>{partnerSnapshot?.city}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span className="tabular-nums">Age {partnerSnapshot?.age}</span>
+                      <span aria-hidden="true"> · </span>
+                      <span>{partnerSnapshot?.occupation}</span>
+                    </p>
+                    <h2 className="font-display text-4xl font-extrabold tracking-tight text-black">
+                      Meet {partnerSnapshot?.firstName}
+                    </h2>
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5">
@@ -1710,15 +1818,23 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                   >
                     <div className="space-y-3">
                       <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b-2 border-black/15">
-                        <div>
-                          <p className="font-mono text-xs font-bold text-black/70">
-                            {profile
-                              ? `${profile.city} · Age ${profile.age}${profile.occupation ? ` · ${profile.occupation}` : ''}`
-                              : 'Account paused or temporarily hidden'}
-                          </p>
-                          <h3 className="font-display text-2xl font-extrabold text-black mt-0.5">
-                            {displayName}
-                          </h3>
+                        <div className="flex items-center gap-3.5">
+                          <ProfileAvatar
+                            name={displayName}
+                            photoUrl={profile?.photoUrl}
+                            sizeClass="w-16 h-16"
+                            textClass="text-2xl"
+                          />
+                          <div>
+                            <p className="font-mono text-xs font-bold text-black/70">
+                              {profile
+                                ? `${profile.city} · Age ${profile.age}${profile.occupation ? ` · ${profile.occupation}` : ''}`
+                                : 'Account paused or temporarily hidden'}
+                            </p>
+                            <h3 className="font-display text-2xl font-extrabold text-black mt-0.5">
+                              {displayName}
+                            </h3>
+                          </div>
                         </div>
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#ffe17c] border-2 border-black rounded-lg text-[11px] font-mono font-bold text-black">
                           <Heart className="w-3 h-3 fill-black" />

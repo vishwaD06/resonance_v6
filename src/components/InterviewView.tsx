@@ -12,7 +12,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { ArrowRight, CheckCircle2, RotateCcw, Send } from 'lucide-react';
+import { ArrowRight, Camera, CheckCircle2, RotateCcw, Send } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { postApiJson } from '../lib/apiClient';
 import { db } from '../lib/firebase';
@@ -22,7 +22,9 @@ import {
   OperationType,
   runWithTokenRetry,
 } from '../lib/firestoreError';
+import { compressProfilePhoto, isValidProfilePhotoDataUrl } from '../lib/imageUpload';
 import { GenderOption, InterviewTurn, MatchProfile, RelationshipIntent } from '../types';
+import { ProfileAvatar } from './ProfileAvatar';
 
 interface InterviewViewProps {
   onCompleteNavigate: () => void;
@@ -43,6 +45,9 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
   const [city, setCity] = useState('');
   const [occupation, setOccupation] = useState('');
   const [relationshipIntent, setRelationshipIntent] = useState<RelationshipIntent>('long-term');
+  const [photoUrl, setPhotoUrl] = useState<string>('');
+  const [photoBusy, setPhotoBusy] = useState(false);
+  const [photoNotice, setPhotoNotice] = useState<string | null>(null);
   const [basicsSaved, setBasicsSaved] = useState(false);
 
   // Interview interaction state
@@ -76,6 +81,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           setCity(p.city);
           setOccupation(p.occupation);
           setRelationshipIntent(p.relationshipIntent);
+          setPhotoUrl(p.photoUrl || '');
           setBasicsSaved(true);
         } else if (active) {
           setFirstName(userAccount?.displayName || firebaseUser?.displayName || '');
@@ -170,6 +176,10 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
       setError('Please enter your first name, a valid age (18–99), and your city.');
       return;
     }
+    if (!isValidProfilePhotoDataUrl(photoUrl)) {
+      setError('Please upload a dating profile picture before beginning your interview.');
+      return;
+    }
     const cleanAge = Math.round(parsedAge);
 
     setSendingTurn(true);
@@ -194,6 +204,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             interviewCompleted: false,
             activeForMatching: false,
             isStarterPool: false,
+            ...(photoUrl ? { photoUrl } : {}),
             accountStatus: userAccount?.status === 'suspended' ? 'suspended' : 'active',
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
@@ -206,6 +217,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             city: city.trim().slice(0, 80),
             occupation: occupation.trim().slice(0, 80),
             relationshipIntent,
+            ...(photoUrl ? { photoUrl } : {}),
             updatedAt: serverTimestamp(),
           });
         }
@@ -280,6 +292,10 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
 
   const handleSynthesizeProfile = async () => {
     setError(null);
+    if (!isValidProfilePhotoDataUrl(photoUrl)) {
+      setError('A dating profile picture is required to complete your profile. Please upload one below.');
+      return;
+    }
     setSynthesizing(true);
     try {
       const token = await getFreshToken();
@@ -337,6 +353,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
         embedding: safeEmbedding,
         interviewCompleted: true,
         activeForMatching: userAccount?.status !== 'paused' && userAccount?.status !== 'suspended',
+        ...(photoUrl ? { photoUrl } : {}),
         accountStatus: userAccount?.status ?? 'active',
       };
 
@@ -423,6 +440,47 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
     }
   };
 
+  const handlePhotoFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    persistImmediately: boolean,
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setError(null);
+    setPhotoNotice(null);
+    setPhotoBusy(true);
+    try {
+      const compressed = await compressProfilePhoto(file);
+      setPhotoUrl(compressed);
+
+      if (persistImmediately && uid) {
+        await runWithTokenRetry(() =>
+          updateDoc(doc(db, 'profiles', uid), {
+            photoUrl: compressed,
+            updatedAt: serverTimestamp(),
+          }),
+        );
+        setProfile((prev) => (prev ? { ...prev, photoUrl: compressed } : prev));
+        setPhotoNotice('Dating profile photo saved. Matches can see it in discovery and match cards.');
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error && !('code' in err)
+          ? err.message
+          : formatFirestoreActionError(
+              err,
+              OperationType.UPDATE,
+              `profiles/${uid}`,
+              'Unable to save profile photo right now.',
+            ),
+      );
+    } finally {
+      setPhotoBusy(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="min-h-[calc(100vh-5rem)] bg-white py-14 px-6">
@@ -458,14 +516,24 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           </div>
         )}
 
+        {photoNotice && (
+          <div className="mb-6 p-4 rounded-xl bg-[#b7c6c2] border-2 border-black nb-shadow-sm text-xs font-bold text-black flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{photoNotice}</span>
+          </div>
+        )}
+
         {/* Completed Profile Portrait View */}
         {profile?.interviewCompleted && (
           <div className="mb-10 bg-[#b7c6c2] border-2 border-black nb-shadow-lg rounded-2xl p-8">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 pb-5 border-b-2 border-black">
-              <div className="flex items-center gap-3">
-                <div className="w-10 h-10 bg-black text-[#ffe17c] border-2 border-black rounded-xl flex items-center justify-center shrink-0">
-                  <CheckCircle2 className="w-5 h-5" />
-                </div>
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6 pb-5 border-b-2 border-black">
+              <div className="flex items-center gap-4">
+                <ProfileAvatar
+                  name={profile.firstName}
+                  photoUrl={photoUrl || profile.photoUrl}
+                  sizeClass="w-16 h-16"
+                  textClass="text-2xl"
+                />
                 <div>
                   <h2 className="font-display text-2xl font-extrabold tracking-tight text-black">
                     Synthesized Member Portrait
@@ -474,10 +542,30 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
                     {profile.firstName} · {profile.age} · {profile.city} ·{' '}
                     {profile.embedding.length}-dim semantic vector stored
                   </p>
+                  <p className="text-[11px] font-bold text-black/70 mt-0.5">
+                    Dating photo visible only in 1-to-1 matching (excluded from Community Circles).
+                  </p>
                 </div>
               </div>
 
-              <div className="flex flex-wrap items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <label className="nb-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold cursor-pointer">
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>
+                    {photoBusy
+                      ? 'Saving...'
+                      : isValidProfilePhotoDataUrl(photoUrl || profile.photoUrl)
+                        ? 'Change Photo'
+                        : 'Upload Required Photo'}
+                  </span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={photoBusy}
+                    onChange={(e) => void handlePhotoFileChange(e, true)}
+                    className="sr-only"
+                  />
+                </label>
                 <button
                   type="button"
                   onClick={handleRestartInterview}
@@ -561,6 +649,38 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             <p className="text-sm font-medium text-black/80 mb-6">
               These details anchor your non-PII matching profile before the AI conversation begins.
             </p>
+
+            <div className="mb-6 p-4 bg-white border-2 border-black nb-shadow-sm rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <ProfileAvatar
+                  name={firstName}
+                  photoUrl={photoUrl}
+                  sizeClass="w-16 h-16"
+                  textClass="text-xl"
+                />
+                <div>
+                  <p className="text-xs font-bold text-black">
+                    Dating Profile Picture <span className="text-[#B91C1C]">*Required</span>
+                  </p>
+                  <p className="text-[11px] font-medium text-black/75 mt-0.5 leading-snug">
+                    Required to complete your dating profile. Shown only during 1-to-1 matching (never in Community Circles).
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <label className="nb-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold cursor-pointer">
+                  <Camera className="w-3.5 h-3.5" />
+                  <span>{photoBusy ? 'Processing...' : photoUrl ? 'Change Photo' : 'Upload Photo'}</span>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    disabled={photoBusy}
+                    onChange={(e) => void handlePhotoFileChange(e, false)}
+                    className="sr-only"
+                  />
+                </label>
+              </div>
+            </div>
 
             <div className="grid sm:grid-cols-2 gap-4 mb-6">
               <div>
@@ -732,6 +852,29 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
               </div>
 
               <div className="border-t-2 border-black p-5 bg-[#ffe17c]">
+                {!isValidProfilePhotoDataUrl(photoUrl) && (
+                  <div className="mb-4 p-3.5 bg-white border-2 border-black rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <p className="text-xs font-extrabold text-black">
+                        Dating Profile Picture Required
+                      </p>
+                      <p className="text-[11px] font-medium text-black/75">
+                        Upload a photo before finalizing your profile (shown only in dating &amp; matching, never in Community Circles).
+                      </p>
+                    </div>
+                    <label className="nb-btn-primary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold cursor-pointer shrink-0">
+                      <Camera className="w-3.5 h-3.5" />
+                      <span>{photoBusy ? 'Saving...' : 'Upload Required Photo'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        disabled={photoBusy}
+                        onChange={(e) => void handlePhotoFileChange(e, true)}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+                )}
                 <form onSubmit={handleSendReply} className="flex flex-col sm:flex-row gap-3">
                   <textarea
                     rows={2}

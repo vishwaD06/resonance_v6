@@ -30,7 +30,13 @@ import { auth, db, googleAuthProvider } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreError';
 import { UserAccount, UserSession } from '../types';
 
-const BOOTSTRAP_ADMIN_EMAIL = 'vishwajeetdaspute@gmail.com';
+const BOOTSTRAP_ADMIN_EMAILS = [
+  'vishwajeetdaspute@gmail.com',
+  'prathameshdaph0207@gmail.com',
+];
+function isBootstrapAdminEmail(email?: string | null): boolean {
+  return Boolean(email && BOOTSTRAP_ADMIN_EMAILS.includes(email.trim().toLowerCase()));
+}
 const SESSION_TAB_KEY = 'resonance_tab_session_id';
 
 function withTimeout<T>(promise: Promise<T>, ms: number, timeoutMessage: string): Promise<T> {
@@ -152,8 +158,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             (user.displayName && user.displayName.trim().slice(0, 80)) ||
             (user.email ? user.email.split('@')[0].slice(0, 80) : 'Member');
 
+          const isBootAdmin = isBootstrapAdminEmail(user.email) && user.emailVerified;
+
           if (!snap.exists()) {
-            const isBootAdmin = user.email === BOOTSTRAP_ADMIN_EMAIL && user.emailVerified;
             await setDoc(userRef, {
               uid: user.uid,
               email: user.email || 'member@resonance.local',
@@ -171,6 +178,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
               setSessionNotice('Your session was signed out from another device.');
               await signOut(auth);
               return;
+            }
+            if (isBootAdmin && existingData.role !== 'admin') {
+              await updateDoc(userRef, {
+                role: 'admin',
+                updatedAt: serverTimestamp(),
+              });
             }
           }
 
@@ -509,7 +522,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const isAdmin = Boolean(
     emailVerified &&
-      (firebaseUser?.email === BOOTSTRAP_ADMIN_EMAIL || userAccount?.role === 'admin'),
+      (isBootstrapAdminEmail(firebaseUser?.email) || userAccount?.role === 'admin'),
   );
 
   const value = useMemo<AuthContextValue>(

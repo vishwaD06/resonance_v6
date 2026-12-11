@@ -1,7 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Bell, CheckCircle2, Clock, Sparkles, Zap } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { Bell, CheckCircle2, Clock, Heart, History, MessageSquare, Sparkles, X, Zap } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useMatchNotifications } from '../hooks/useMatchNotifications';
+import { db } from '../lib/firebase';
+import { handleFirestoreError, OperationType } from '../lib/firestoreError';
+import { CuratedMatch, MatchProfile, UserSwipe } from '../types';
+import { ProfileAvatar } from './ProfileAvatar';
 
 export type AppRoute =
   | 'landing'
@@ -33,18 +38,138 @@ export function Navbar({ currentRoute, onNavigate }: NavbarProps) {
   } = useMatchNotifications(firebaseUser?.uid || '', isAuthenticatedWorkspace);
 
   const [bellOpen, setBellOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [recentSwipes, setRecentSwipes] = useState<UserSwipe[]>([]);
+  const [recentMatches, setRecentMatches] = useState<CuratedMatch[]>([]);
+  const [poolProfiles, setPoolProfiles] = useState<MatchProfile[]>([]);
   const bellRef = useRef<HTMLDivElement | null>(null);
+  const historyRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!bellOpen) return;
+    if (!bellOpen && !historyOpen) return;
     const handleOutside = (e: MouseEvent) => {
-      if (bellRef.current && !bellRef.current.contains(e.target as Node)) {
+      if (bellOpen && bellRef.current && !bellRef.current.contains(e.target as Node)) {
         setBellOpen(false);
+      }
+      if (historyOpen && historyRef.current && !historyRef.current.contains(e.target as Node)) {
+        setHistoryOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [bellOpen]);
+  }, [bellOpen, historyOpen]);
+
+  useEffect(() => {
+    const uid = firebaseUser?.uid || '';
+    if (!isAuthenticatedWorkspace || !uid || !historyOpen) return;
+
+    const unsubSwipes = onSnapshot(
+      query(collection(db, 'swipes'), where('fromUserId', '==', uid)),
+      (snap) => {
+        setRecentSwipes(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<UserSwipe, 'id'>) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'swipes'),
+    );
+
+    const unsubMatches = onSnapshot(
+      query(collection(db, 'matches'), where('participants', 'array-contains', uid)),
+      (snap) => {
+        setRecentMatches(snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CuratedMatch, 'id'>) })));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'matches'),
+    );
+
+    const unsubProfiles = onSnapshot(
+      query(
+        collection(db, 'profiles'),
+        where('interviewCompleted', '==', true),
+        where('activeForMatching', '==', true),
+      ),
+      (snap) => {
+        setPoolProfiles(snap.docs.map((d) => d.data() as MatchProfile));
+      },
+      (err) => handleFirestoreError(err, OperationType.LIST, 'profiles'),
+    );
+
+    return () => {
+      unsubSwipes();
+      unsubMatches();
+      unsubProfiles();
+    };
+  }, [isAuthenticatedWorkspace, firebaseUser?.uid, historyOpen]);
+
+  const historyItems = useMemo(() => {
+    const uid = firebaseUser?.uid || '';
+    if (!uid) return [];
+    const toMs = (ts: unknown): number => {
+      if (!ts || typeof ts !== 'object') return 0;
+      const m = ts as { toMillis?: () => number; seconds?: number };
+      if (typeof m.toMillis === 'function') return m.toMillis();
+      if (typeof m.seconds === 'number') return m.seconds * 1000;
+      return 0;
+    };
+    const formatTime = (ms: number): string => {
+      if (!ms) return 'Recent';
+      const diffMins = Math.max(0, Math.floor((Date.now() - ms) / 60000));
+      if (diffMins < 1) return 'Just now';
+      if (diffMins < 60) return `${diffMins}m ago`;
+      const diffHours = Math.floor(diffMins / 60);
+      if (diffHours < 24) return `${diffHours}h ago`;
+      return new Date(ms).toLocaleDateString();
+    };
+
+    const profileMap = new Map(poolProfiles.map((p) => [p.userId, p]));
+    const matchedPartnerIds = new Set<string>();
+    const items: Array<{
+      id: string;
+      kind: 'chat' | 'liked' | 'passed';
+      name: string;
+      photoUrl?: string;
+      subtitle: string;
+      badge: string;
+      timeLabel: string;
+      ts: number;
+      matchId?: string;
+    }> = [];
+
+    for (const m of recentMatches) {
+      const isA = m.userAId === uid;
+      const otherId = isA ? m.userBId : m.userAId;
+      matchedPartnerIds.add(otherId);
+      const snap = isA ? m.partnerSnapshotB : m.partnerSnapshotA;
+      const liveProf = profileMap.get(otherId);
+      const ms = toMs(m.updatedAt) || toMs(m.createdAt);
+      items.push({
+        id: `match_${m.id}`,
+        kind: m.status === 'passed' ? 'passed' : 'chat',
+        name: snap.firstName,
+        photoUrl: liveProf?.photoUrl || snap.photoUrl,
+        subtitle: `${snap.city} · Age ${snap.age}`,
+        badge: m.status === 'passed' ? 'Passed' : 'Chat Unlocked',
+        timeLabel: formatTime(ms),
+        ts: ms,
+        matchId: m.status === 'passed' ? undefined : m.id,
+      });
+    }
+
+    for (const s of recentSwipes) {
+      if (matchedPartnerIds.has(s.toUserId)) continue;
+      const prof = profileMap.get(s.toUserId);
+      const ms = toMs(s.updatedAt) || toMs(s.createdAt);
+      items.push({
+        id: `swipe_${s.swipeId}`,
+        kind: s.direction === 'like' ? 'liked' : 'passed',
+        name: prof?.firstName || 'Member',
+        photoUrl: prof?.photoUrl,
+        subtitle: prof ? `${prof.city} · Age ${prof.age}` : 'Profile paused or unavailable',
+        badge: s.direction === 'like' ? 'Right Swiped' : 'Left Swiped',
+        timeLabel: formatTime(ms),
+        ts: ms,
+      });
+    }
+
+    return items.sort((a, b) => b.ts - a.ts).slice(0, 20);
+  }, [firebaseUser?.uid, recentMatches, recentSwipes, poolProfiles]);
 
   const navLinks: Array<{ label: string; route: AppRoute; anchor?: string }> =
     isAuthenticatedWorkspace
@@ -124,8 +249,108 @@ export function Navbar({ currentRoute, onNavigate }: NavbarProps) {
           })}
         </nav>
 
-        {/* Right: Notification Bell (when verified) + Primary Neo-Brutalist action button */}
+        {/* Right: Recent History + Notification Bell (when verified) + Primary Neo-Brutalist action button */}
         <div className="flex items-center gap-3 shrink-0">
+          {isAuthenticatedWorkspace && (
+            <div ref={historyRef} className="relative">
+              <button
+                type="button"
+                aria-label="Recent swipe and match history"
+                title="Recent Activity History"
+                onClick={() => {
+                  setBellOpen(false);
+                  setHistoryOpen((prev) => !prev);
+                }}
+                className={`relative w-10 h-10 border-2 border-black rounded-xl nb-shadow-sm flex items-center justify-center transition-colors cursor-pointer ${
+                  historyOpen ? 'bg-[#b7c6c2]' : 'bg-white hover:bg-[#b7c6c2]'
+                }`}
+              >
+                <History className="w-4 h-4 text-black" />
+              </button>
+
+              {historyOpen && (
+                <div className="absolute right-0 mt-3 w-80 sm:w-96 bg-white border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden z-50">
+                  <div className="px-4 py-3 bg-[#171e19] text-white border-b-2 border-black flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold uppercase text-[#ffe17c]">
+                      Recent Activity History
+                    </span>
+                    <span className="px-2 py-0.5 bg-[#b7c6c2] text-black border border-black rounded-md font-mono text-[10px] font-bold">
+                      {historyItems.length} recent
+                    </span>
+                  </div>
+
+                  <div className="divide-y-2 divide-black/10 max-h-80 overflow-y-auto">
+                    {historyItems.length === 0 ? (
+                      <div className="p-5 text-xs font-medium text-black/75">
+                        No recent swipes or matches yet. Visit Matches to discover compatible members.
+                      </div>
+                    ) : (
+                      historyItems.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            if (item.matchId && typeof window !== 'undefined') {
+                              window.sessionStorage.setItem('resonance_selected_match', item.matchId);
+                              window.dispatchEvent(
+                                new CustomEvent('resonance:select-match', {
+                                  detail: { matchId: item.matchId },
+                                }),
+                              );
+                            }
+                            setHistoryOpen(false);
+                            onNavigate('match');
+                          }}
+                          className="w-full text-left p-3.5 hover:bg-[#ffe17c]/35 transition-colors flex items-center justify-between gap-3 cursor-pointer"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <ProfileAvatar
+                              name={item.name}
+                              photoUrl={item.photoUrl}
+                              sizeClass="w-10 h-10"
+                              textClass="text-sm"
+                            />
+                            <div className="min-w-0">
+                              <p className="text-xs font-extrabold text-black truncate">
+                                {item.name}
+                              </p>
+                              <p className="text-[11px] font-medium text-black/70 truncate">
+                                {item.subtitle}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex flex-col items-end gap-1 shrink-0">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-black font-mono text-[10px] font-bold ${
+                                item.kind === 'chat'
+                                  ? 'bg-[#ffe17c] text-black'
+                                  : item.kind === 'liked'
+                                    ? 'bg-[#b7c6c2] text-black'
+                                    : 'bg-white text-black/70'
+                              }`}
+                            >
+                              {item.kind === 'chat' ? (
+                                <MessageSquare className="w-2.5 h-2.5" />
+                              ) : item.kind === 'liked' ? (
+                                <Heart className="w-2.5 h-2.5" />
+                              ) : (
+                                <X className="w-2.5 h-2.5" />
+                              )}
+                              <span>{item.badge}</span>
+                            </span>
+                            <span className="font-mono text-[10px] text-black/60">
+                              {item.timeLabel}
+                            </span>
+                          </div>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {isAuthenticatedWorkspace && (
             <div ref={bellRef} className="relative">
               <button
@@ -133,6 +358,7 @@ export function Navbar({ currentRoute, onNavigate }: NavbarProps) {
                 aria-label="Match notifications"
                 onClick={() => {
                   const next = !bellOpen;
+                  setHistoryOpen(false);
                   setBellOpen(next);
                   if (next && unreadActionCount > 0) markAllRead();
                 }}

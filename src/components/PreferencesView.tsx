@@ -26,12 +26,13 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
 
   const [minAgeInput, setMinAgeInput] = useState('18');
   const [maxAgeInput, setMaxAgeInput] = useState('45');
-  const [preferredGenders, setPreferredGenders] = useState<GenderOption[]>(['woman']);
+  const [myGender, setMyGender] = useState<GenderOption>('woman');
   const [relationshipIntent, setRelationshipIntent] = useState<RelationshipIntent>('long-term');
   const [dealbreakersText, setDealbreakersText] = useState('');
   const [activeForMatching, setActiveForMatching] = useState(true);
   const [hasProfile, setHasProfile] = useState(false);
-  const [profileGender, setProfileGender] = useState<GenderOption | null>(null);
+
+  const oppositeGender: GenderOption = myGender === 'man' ? 'woman' : 'man';
 
   useEffect(() => {
     if (!uid) return;
@@ -52,28 +53,26 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
           const p = profSnap.data() as MatchProfile;
           setHasProfile(true);
           setActiveForMatching(p.activeForMatching && (p.accountStatus ?? 'active') === 'active');
-          loadedProfileGender = p.gender;
-          setProfileGender(p.gender);
+          if (p.gender === 'man' || p.gender === 'woman') {
+            loadedProfileGender = p.gender;
+            setMyGender(p.gender);
+          }
         }
 
         if (active && prefSnap.exists()) {
           const d = prefSnap.data() as MatchPreferences;
           setMinAgeInput(String(d.minAge));
           setMaxAgeInput(String(d.maxAge));
-          if (loadedProfileGender === 'man') {
-            setPreferredGenders(['woman']);
-          } else if (loadedProfileGender === 'woman') {
-            setPreferredGenders(['man']);
-          } else {
-            const binaryOnly = (d.preferredGenders || []).filter(
+          if (!loadedProfileGender) {
+            const prefFirst = (d.preferredGenders || []).find(
               (g): g is GenderOption => g === 'woman' || g === 'man',
             );
-            setPreferredGenders(binaryOnly.length ? [binaryOnly[0]] : ['woman']);
+            if (prefFirst) {
+              setMyGender(prefFirst === 'man' ? 'woman' : 'man');
+            }
           }
           setRelationshipIntent(d.relationshipIntent);
           setDealbreakersText((d.dealbreakers || []).join(', '));
-        } else if (active && loadedProfileGender) {
-          setPreferredGenders([loadedProfileGender === 'man' ? 'woman' : 'man']);
         }
       } catch (err) {
         handleFirestoreError(err, OperationType.GET, `preferences/${uid}`);
@@ -106,10 +105,6 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
       setError('Minimum age must be between 18 and 99 and no greater than maximum age.');
       return;
     }
-    if (preferredGenders.length === 0) {
-      setError('Select at least one gender preference.');
-      return;
-    }
 
     const dealbreakers = dealbreakersText
       .split(',')
@@ -120,17 +115,7 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
     const cleanMinAge = Math.round(parsedMinAge);
     const cleanMaxAge = Math.round(parsedMaxAge);
     const cleanMaxDistance = 5000;
-    const effectivePreferredGenders: GenderOption[] =
-      profileGender === 'man'
-        ? ['woman']
-        : profileGender === 'woman'
-          ? ['man']
-          : preferredGenders.filter((g) => g === 'woman' || g === 'man').slice(0, 1);
-
-    if (effectivePreferredGenders.length === 0) {
-      setError('Select Female or Male preference.');
-      return;
-    }
+    const effectivePreferredGenders: GenderOption[] = [oppositeGender];
 
     setSaving(true);
     try {
@@ -148,6 +133,7 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
 
         if (hasProfile) {
           await updateDoc(doc(db, 'profiles', uid), {
+            gender: myGender,
             activeForMatching,
             accountStatus: activeForMatching ? 'active' : 'paused',
             prefMinAge: cleanMinAge,
@@ -239,26 +225,21 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
 
           <div>
             <span className="block text-xs font-bold text-black mb-2">
-              Gender Compatibility (Male ↔ Female Only)
+              Your Gender &amp; Matching Direction (Male ↔ Female Only)
             </span>
-            {profileGender === 'man' || profileGender === 'woman' ? (
-              <div className="px-4 py-2.5 text-xs font-bold rounded-xl border-2 border-black bg-white text-black inline-block">
-                {profileGender === 'man'
-                  ? 'Looking for: Female profiles (18+)'
-                  : 'Looking for: Male profiles (18+)'}
-              </div>
-            ) : (
+            <div className="flex flex-wrap items-center gap-3">
               <div className="flex flex-wrap gap-2.5">
                 {([
                   { value: 'woman', label: 'Female' },
                   { value: 'man', label: 'Male' },
                 ] as Array<{ value: GenderOption; label: string }>).map((opt) => {
-                  const selected = preferredGenders.includes(opt.value);
+                  const selected = myGender === opt.value;
                   return (
                     <button
                       key={opt.value}
                       type="button"
-                      onClick={() => setPreferredGenders([opt.value])}
+                      aria-pressed={selected}
+                      onClick={() => setMyGender(opt.value)}
                       className={`px-4 py-2 text-xs font-bold rounded-xl border-2 border-black transition-all cursor-pointer ${
                         selected
                           ? 'bg-black text-[#ffe17c]'
@@ -270,7 +251,12 @@ export function PreferencesView({ onContinueToMatches }: PreferencesViewProps) {
                   );
                 })}
               </div>
-            )}
+              <div className="px-4 py-2 text-xs font-bold rounded-xl border-2 border-black bg-[#b7c6c2] text-black">
+                {myGender === 'man'
+                  ? 'Matching with: Female profiles (18+)'
+                  : 'Matching with: Male profiles (18+)'}
+              </div>
+            </div>
           </div>
 
           <div>

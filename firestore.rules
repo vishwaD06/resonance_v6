@@ -311,10 +311,12 @@ service cloud.firestore {
         && (!('accountStatus' in profB) || profB.accountStatus == 'active')
         && !exists(/databases/$(database)/documents/blocks/$(userAId + '_' + userBId))
         && !exists(/databases/$(database)/documents/blocks/$(userBId + '_' + userAId))
-        && exists(/databases/$(database)/documents/swipes/$(userAId + '_' + userBId))
-        && get(/databases/$(database)/documents/swipes/$(userAId + '_' + userBId)).data.direction == 'like'
-        && exists(/databases/$(database)/documents/swipes/$(userBId + '_' + userAId))
-        && get(/databases/$(database)/documents/swipes/$(userBId + '_' + userAId)).data.direction == 'like';
+        && (!exists(/databases/$(database)/documents/swipes/$(userAId + '_' + userBId)) || get(/databases/$(database)/documents/swipes/$(userAId + '_' + userBId)).data.direction == 'like')
+        && (!exists(/databases/$(database)/documents/swipes/$(userBId + '_' + userAId)) || get(/databases/$(database)/documents/swipes/$(userBId + '_' + userAId)).data.direction == 'like')
+        && (
+          (exists(/databases/$(database)/documents/swipes/$(userAId + '_' + userBId)) && get(/databases/$(database)/documents/swipes/$(userAId + '_' + userBId)).data.direction == 'like')
+          || (exists(/databases/$(database)/documents/swipes/$(userBId + '_' + userAId)) && get(/databases/$(database)/documents/swipes/$(userBId + '_' + userAId)).data.direction == 'like')
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -343,9 +345,10 @@ service cloud.firestore {
         && isValidWaitlistEntry(incoming())
         && incoming().createdAt == request.time
         && (!('userId' in incoming()) || incoming().userId == request.auth.uid);
-      allow delete: if isValidId(entryId)
-        && isVerifiedUser()
-        && entryId == 'wait_' + request.auth.uid;
+      allow delete: if isValidId(entryId) && (
+        isAdmin()
+        || (isVerifiedUser() && entryId == 'wait_' + request.auth.uid)
+      );
     }
 
     // -------------------------------------------------------------------------
@@ -373,10 +376,11 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'status', 'sessionMinAuthTime', 'updatedAt']))
           || (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'updatedAt']))
         );
+      allow delete: if isValidId(userId) && isAdmin();
 
       match /sessions/{sessionId} {
-        allow get: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
-        allow list: if isOwner(userId) && resource.data.userId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(sessionId) && (isOwner(userId) || isAdmin());
+        allow list: if (isOwner(userId) && resource.data.userId == request.auth.uid) || isBootstrapAdmin();
         allow create: if isValidId(userId) && isValidId(sessionId)
           && isOwner(userId)
           && isValidUserSession(incoming(), userId, sessionId)
@@ -390,17 +394,17 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().lastActiveAt == request.time
           && incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'lastActiveAt']);
-        allow delete: if isValidId(userId) && isValidId(sessionId) && isOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(sessionId) && (isOwner(userId) || isAdmin());
       }
 
       match /interviewTurns/{turnId} {
-        allow get: if isValidId(userId) && isValidId(turnId) && isVerifiedOwner(userId);
-        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+        allow get: if isValidId(userId) && isValidId(turnId) && (isVerifiedOwner(userId) || isAdmin());
+        allow list: if (isVerifiedOwner(userId) && resource.data.userId == request.auth.uid) || isBootstrapAdmin();
         allow create: if isValidId(userId) && isValidId(turnId)
           && isVerifiedOwner(userId)
           && isValidInterviewTurn(incoming(), userId)
           && incoming().createdAt == request.time;
-        allow delete: if isValidId(userId) && isValidId(turnId) && isVerifiedOwner(userId);
+        allow delete: if isValidId(userId) && isValidId(turnId) && (isVerifiedOwner(userId) || isAdmin());
       }
     }
 
@@ -444,6 +448,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['firstName', 'age', 'gender', 'city', 'occupation', 'bioSummary', 'communicationStyle', 'lifestyleRhythm', 'relationshipIntent', 'coreValues', 'embedding', 'interviewCompleted', 'activeForMatching', 'photoUrl', 'prefMinAge', 'prefMaxAge', 'maxDistanceKm', 'lat', 'lng', 'accountStatus', 'updatedAt']))
           || isAdmin()
         );
+      allow delete: if isValidId(userId) && isAdmin();
     }
 
     // -------------------------------------------------------------------------
@@ -462,6 +467,7 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['minAge', 'maxAge', 'preferredGenders', 'maxDistanceKm', 'relationshipIntent', 'dealbreakers', 'updatedAt']);
+      allow delete: if isValidId(userId) && isAdmin();
     }
 
     // -------------------------------------------------------------------------
@@ -506,6 +512,7 @@ service cloud.firestore {
             && (incoming().status in ['b_accepted', 'passed'] || (incoming().status == 'mutual' && existing().aAccepted == true))
             && incoming().diff(existing()).affectedKeys().hasOnly(['bAccepted', 'status', 'updatedAt']))
         );
+      allow delete: if isValidId(matchId) && isAdmin();
 
       match /messages/{messageId} {
         allow get: if isValidId(matchId) && isValidId(messageId) && isVerifiedUser()
@@ -520,6 +527,7 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/matches/$(matchId)).data.status == 'mutual'
           && request.auth.uid in get(/databases/$(database)/documents/matches/$(matchId)).data.participants
           && incoming().participants == get(/databases/$(database)/documents/matches/$(matchId)).data.participants;
+        allow delete: if isValidId(matchId) && isValidId(messageId) && isAdmin();
       }
     }
 
@@ -561,6 +569,7 @@ service cloud.firestore {
             && incoming().proposedTime == existing().proposedTime
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
         );
+      allow delete: if isValidId(requestId) && isAdmin();
     }
 
     // -------------------------------------------------------------------------
@@ -576,6 +585,7 @@ service cloud.firestore {
         && isValidInteractionLog(incoming())
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/matches/$(incoming().matchId));
+      allow delete: if isValidId(interactionId) && isAdmin();
     }
 
     // -------------------------------------------------------------------------
@@ -690,6 +700,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['direction', 'updatedAt']);
+      allow delete: if isValidId(swipeId) && isAdmin();
     }
 
     // -------------------------------------------------------------------------
@@ -715,9 +726,10 @@ service cloud.firestore {
         && incoming().blockerId == request.auth.uid
         && incoming().createdAt == request.time
         && exists(/databases/$(database)/documents/profiles/$(incoming().blockedId));
-      allow delete: if isValidId(blockId)
-        && isVerifiedUser()
-        && existing().blockerId == request.auth.uid;
+      allow delete: if isValidId(blockId) && (
+        isAdmin()
+        || (isVerifiedUser() && existing().blockerId == request.auth.uid)
+      );
     }
   }
 }

@@ -1,16 +1,20 @@
 import React, { useEffect, useState } from 'react';
 import {
   collection,
+  deleteDoc,
   doc,
   getDocs,
+  query,
   serverTimestamp,
   updateDoc,
+  where,
+  writeBatch,
 } from 'firebase/firestore';
-import { RefreshCw, Sparkles } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, RefreshCw, Sparkles, Trash2 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { postApiJson } from '../lib/apiClient';
 import { db } from '../lib/firebase';
-import { handleFirestoreError, OperationType } from '../lib/firestoreError';
+import { formatFirestoreActionError, handleFirestoreError, OperationType } from '../lib/firestoreError';
 import {
   ConciergeRequest,
   InteractionLog,
@@ -19,7 +23,8 @@ import {
 } from '../types';
 
 export function AdminOpsView() {
-  const { getFreshToken } = useAuth();
+  const { firebaseUser, getFreshToken } = useAuth();
+  const currentAdminUid = firebaseUser?.uid || '';
 
   const [tab, setTab] = useState<'pool' | 'concierge' | 'logs'>('pool');
   const [profiles, setProfiles] = useState<MatchProfile[]>([]);
@@ -27,6 +32,10 @@ export function AdminOpsView() {
   const [interactions, setInteractions] = useState<InteractionLog[]>([]);
   const [waitlist, setWaitlist] = useState<WaitlistEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [confirmDeleteProfile, setConfirmDeleteProfile] = useState<MatchProfile | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
+  const [adminError, setAdminError] = useState<string | null>(null);
 
   // Concierge proposal editor state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -84,6 +93,104 @@ export function AdminOpsView() {
       await loadAll();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `profiles/${p.userId}`);
+    }
+  };
+
+  const handleDeleteAccount = async (target: MatchProfile) => {
+    const targetUid = target.userId;
+    if (!targetUid || targetUid === currentAdminUid) return;
+
+    setDeletingUserId(targetUid);
+    setAdminError(null);
+    setAdminNotice(null);
+
+    try {
+      const deleteInBatches = async (refs: Array<ReturnType<typeof doc>>) => {
+        for (let i = 0; i < refs.length; i += 400) {
+          const chunk = refs.slice(i, i + 400);
+          const batch = writeBatch(db);
+          chunk.forEach((r) => batch.delete(r));
+          await batch.commit();
+        }
+      };
+
+      const refsToDelete: Array<ReturnType<typeof doc>> = [];
+
+      // 1. Matches & their message subcollections
+      const matchesSnap = await getDocs(
+        query(collection(db, 'matches'), where('participants', 'array-contains', targetUid)),
+      );
+      for (const mDoc of matchesSnap.docs) {
+        const msgSnap = await getDocs(collection(db, 'matches', mDoc.id, 'messages'));
+        msgSnap.docs.forEach((msg) => refsToDelete.push(msg.ref));
+        refsToDelete.push(mDoc.ref);
+      }
+
+      // 2. Concierge requests & interactions
+      const [concSnap, intSnap, swFromSnap, swToSnap, blOutSnap, blInSnap, sessSnap, turnsSnap] =
+        await Promise.all([
+          getDocs(
+            query(
+              collection(db, 'conciergeRequests'),
+              where('participants', 'array-contains', targetUid),
+            ),
+          ),
+          getDocs(query(collection(db, 'interactions'), where('userId', '==', targetUid))),
+          getDocs(query(collection(db, 'swipes'), where('fromUserId', '==', targetUid))),
+          getDocs(query(collection(db, 'swipes'), where('toUserId', '==', targetUid))),
+          getDocs(query(collection(db, 'blocks'), where('blockerId', '==', targetUid))),
+          getDocs(query(collection(db, 'blocks'), where('blockedId', '==', targetUid))),
+          getDocs(collection(db, 'users', targetUid, 'sessions')),
+          getDocs(collection(db, 'users', targetUid, 'interviewTurns')),
+        ]);
+
+      [
+        ...concSnap.docs,
+        ...intSnap.docs,
+        ...swFromSnap.docs,
+        ...swToSnap.docs,
+        ...blOutSnap.docs,
+        ...blInSnap.docs,
+        ...sessSnap.docs,
+        ...turnsSnap.docs,
+      ].forEach((d) => refsToDelete.push(d.ref));
+
+      // Deduplicate doc paths before batching
+      const seenPaths = new Set<string>();
+      const uniqueRefs = refsToDelete.filter((r) => {
+        if (seenPaths.has(r.path)) return false;
+        seenPaths.add(r.path);
+        return true;
+      });
+      await deleteInBatches(uniqueRefs);
+
+      // Delete top-level account & waitlist docs individually (may not exist for every user)
+      await Promise.allSettled([
+        deleteDoc(doc(db, 'waitlist', `wait_${targetUid}`)),
+        ...waitlist
+          .filter((w) => w.userId === targetUid)
+          .map((w) => deleteDoc(doc(db, 'waitlist', w.id))),
+        deleteDoc(doc(db, 'preferences', targetUid)),
+        deleteDoc(doc(db, 'profiles', targetUid)),
+        deleteDoc(doc(db, 'users', targetUid)),
+      ]);
+
+      setConfirmDeleteProfile(null);
+      setAdminNotice(
+        `Deleted ${target.firstName}'s account and all associated profile, match, swipe, and chat records.`,
+      );
+      await loadAll();
+    } catch (err) {
+      setAdminError(
+        formatFirestoreActionError(
+          err,
+          OperationType.DELETE,
+          `users/${targetUid}`,
+          'Unable to complete account deletion right now.',
+        ),
+      );
+    } finally {
+      setDeletingUserId(null);
     }
   };
 
@@ -187,59 +294,134 @@ export function AdminOpsView() {
           ))}
         </div>
 
+        {adminError && (
+          <div className="mb-6 p-4 rounded-xl bg-white border-2 border-black nb-shadow-sm text-xs font-bold text-[#B91C1C]">
+            {adminError}
+          </div>
+        )}
+
+        {adminNotice && (
+          <div className="mb-6 p-4 rounded-xl bg-[#b7c6c2] border-2 border-black nb-shadow-sm text-xs font-bold text-black flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <span>{adminNotice}</span>
+          </div>
+        )}
+
         {tab === 'pool' && (
-          <div className="bg-white border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-sm">
-                <thead className="bg-[#ffe17c] text-xs font-bold text-black border-b-2 border-black">
-                  <tr>
-                    <th className="px-5 py-3.5">Member</th>
-                    <th className="px-5 py-3.5">City · Age</th>
-                    <th className="px-5 py-3.5">Intent</th>
-                    <th className="px-5 py-3.5">Vector Dim</th>
-                    <th className="px-5 py-3.5">Pool Status</th>
-                    <th className="px-5 py-3.5 text-right">Moderation</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y-2 divide-black/10">
-                  {profiles.map((p) => (
-                    <tr key={p.userId} className="hover:bg-[#ffe17c]/20">
-                      <td className="px-5 py-3.5 font-bold text-black">
-                        <span>{p.firstName}</span>
-                      </td>
-                      <td className="px-5 py-3.5 text-xs font-bold text-black/75 tabular-nums">
-                        {p.city} · {p.age}
-                      </td>
-                      <td className="px-5 py-3.5 text-xs font-bold text-black/75">
-                        {p.relationshipIntent}
-                      </td>
-                      <td className="px-5 py-3.5 text-xs font-mono font-bold tabular-nums text-black/80">
-                        {p.embedding?.length || 0}
-                      </td>
-                      <td className="px-5 py-3.5 text-xs font-bold">
-                        <span
-                          className={
-                            p.activeForMatching
-                              ? 'text-[#1E6B4B]'
-                              : 'text-black/60'
-                          }
-                        >
-                          {p.activeForMatching ? 'Active' : 'Paused'}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3.5 text-right">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleProfileActive(p)}
-                          className="px-3 py-1 text-xs font-bold bg-[#ffe17c] border-2 border-black rounded-lg hover:bg-black hover:text-[#ffe17c] transition-colors cursor-pointer"
-                        >
-                          {p.activeForMatching ? 'Pause' : 'Activate'}
-                        </button>
-                      </td>
+          <div className="space-y-5">
+            {confirmDeleteProfile && (
+              <div className="p-5 bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-[#B91C1C] shrink-0 mt-0.5" />
+                  <div>
+                    <p className="text-sm font-extrabold text-black">
+                      Confirm permanent deletion of {confirmDeleteProfile.firstName}&apos;s account?
+                    </p>
+                    <p className="text-xs font-medium text-black/80 mt-0.5">
+                      This removes their profile, preferences, swipes, matches, private chats, and signs them out immediately.
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={deletingUserId !== null}
+                    onClick={() => setConfirmDeleteProfile(null)}
+                    className="nb-btn-secondary px-4 py-2 text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={deletingUserId !== null}
+                    onClick={() => void handleDeleteAccount(confirmDeleteProfile)}
+                    className="px-4 py-2 bg-[#B91C1C] text-white border-2 border-black rounded-xl text-xs font-bold hover:bg-black transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {deletingUserId === confirmDeleteProfile.userId
+                      ? 'Deleting Account...'
+                      : 'Permanently Delete'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="bg-white border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-[#ffe17c] text-xs font-bold text-black border-b-2 border-black">
+                    <tr>
+                      <th className="px-5 py-3.5">Member</th>
+                      <th className="px-5 py-3.5">City · Age</th>
+                      <th className="px-5 py-3.5">Intent</th>
+                      <th className="px-5 py-3.5">Vector Dim</th>
+                      <th className="px-5 py-3.5">Pool Status</th>
+                      <th className="px-5 py-3.5 text-right">Moderation</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y-2 divide-black/10">
+                    {profiles.map((p) => {
+                      const isSelf = p.userId === currentAdminUid;
+                      return (
+                        <tr key={p.userId} className="hover:bg-[#ffe17c]/20">
+                          <td className="px-5 py-3.5 font-bold text-black">
+                            <span>{p.firstName}</span>
+                            {isSelf && (
+                              <span className="ml-2 px-1.5 py-0.5 bg-[#b7c6c2] border border-black rounded text-[10px] font-mono font-bold">
+                                You
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-5 py-3.5 text-xs font-bold text-black/75 tabular-nums">
+                            {p.city} · {p.age}
+                          </td>
+                          <td className="px-5 py-3.5 text-xs font-bold text-black/75">
+                            {p.relationshipIntent}
+                          </td>
+                          <td className="px-5 py-3.5 text-xs font-mono font-bold tabular-nums text-black/80">
+                            {p.embedding?.length || 0}
+                          </td>
+                          <td className="px-5 py-3.5 text-xs font-bold">
+                            <span
+                              className={
+                                p.activeForMatching
+                                  ? 'text-[#1E6B4B]'
+                                  : 'text-black/60'
+                              }
+                            >
+                              {p.activeForMatching ? 'Active' : 'Paused'}
+                            </span>
+                          </td>
+                          <td className="px-5 py-3.5 text-right">
+                            <div className="inline-flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleProfileActive(p)}
+                                className="px-3 py-1 text-xs font-bold bg-[#ffe17c] border-2 border-black rounded-lg hover:bg-black hover:text-[#ffe17c] transition-colors cursor-pointer"
+                              >
+                                {p.activeForMatching ? 'Pause' : 'Activate'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isSelf || deletingUserId !== null}
+                                title={
+                                  isSelf
+                                    ? 'You cannot delete your active admin session'
+                                    : `Delete ${p.firstName}'s account`
+                                }
+                                onClick={() => setConfirmDeleteProfile(p)}
+                                className="inline-flex items-center gap-1 px-3 py-1 text-xs font-bold bg-white text-[#B91C1C] border-2 border-black rounded-lg hover:bg-[#B91C1C] hover:text-white transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>Delete</span>
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         )}

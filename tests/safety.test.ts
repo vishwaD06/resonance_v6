@@ -104,3 +104,36 @@ test('Dating profile photo rules bound MIME/size, require photo on completion, a
   assert.equal(communityView.includes('ProfileAvatar'), false);
 });
 
+test('Rules and UI support right-swipe chat unlock, gender selection, history, profile edit, and admin delete', () => {
+  const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
+  assert.match(rules, /allow delete: if isValidId\(userId\) && isAdmin\(\);/);
+  assert.match(rules, /allow delete: if isValidId\(matchId\) && isAdmin\(\);/);
+  assert.match(rules, /data\.direction == 'like'/);
+  assert.match(rules, /profA\.gender == 'man' && profB\.gender == 'woman'/);
+
+  const prefsSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/PreferencesView.tsx'),
+    'utf8',
+  );
+  assert.match(prefsSrc, /Your Gender/);
+  assert.match(prefsSrc, /Matching with: Female profiles/);
+  assert.match(prefsSrc, /Matching with: Male profiles/);
+
+  const interviewSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/InterviewView.tsx'),
+    'utf8',
+  );
+  assert.match(interviewSrc, /Edit Profile/);
+
+  const navbarSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/Navbar.tsx'),
+    'utf8',
+  );
+  assert.match(navbarSrc, /Recent Activity History/);
+
+  const adminSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/AdminOpsView.tsx'),
+    'utf8',
+  );
+  assert.match(adminSrc, /Permanently Delete/);
+});

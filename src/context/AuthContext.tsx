@@ -267,15 +267,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => unsubscribe();
   }, [syncUserAndSession]);
 
-  // Listen to user account (for global sessionMinAuthTime revocation) and active sessions list
+  // Listen to user account (for global sessionMinAuthTime revocation or admin deletion) and active sessions list
   useEffect(() => {
     if (!firebaseUser) return;
 
+    let hadUserDoc = false;
     const userRef = doc(db, 'users', firebaseUser.uid);
     const unsubUser = onSnapshot(
       userRef,
       async (snap) => {
-        if (!snap.exists()) return;
+        if (!snap.exists()) {
+          if (hadUserDoc && !revokingSelfRef.current) {
+            revokingSelfRef.current = true;
+            setUserAccount(null);
+            setSessionNotice('Your account was deleted by an administrator.');
+            await signOut(auth);
+          }
+          return;
+        }
+        hadUserDoc = true;
         const data = snap.data() as UserAccount;
         setUserAccount(data);
         if (

@@ -21,6 +21,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Compass,
   Copy,
   Heart,
   HeartHandshake,
@@ -100,6 +101,13 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
   const [blocksOut, setBlocksOut] = useState<UserBlock[]>([]);
   const [blocksIn, setBlocksIn] = useState<UserBlock[]>([]);
   const [candidatePreview, setCandidatePreview] = useState<CandidatePreview | null>(null);
+  const [selectedMatchId, setSelectedMatchId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const saved = window.sessionStorage.getItem('resonance_selected_match');
+    if (saved) window.sessionStorage.removeItem('resonance_selected_match');
+    return saved;
+  });
+  const [discoveryMode, setDiscoveryMode] = useState(false);
   const [activeTab, setActiveTab] = useState<'chat' | 'concierge' | 'feedback'>('chat');
 
   const [findingMatch, setFindingMatch] = useState(false);
@@ -166,6 +174,19 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     });
     return ids;
   }, [matches]);
+
+  useEffect(() => {
+    const handleSelectMatch = (e: Event) => {
+      const detail = (e as CustomEvent<{ matchId?: string }>).detail;
+      if (detail?.matchId) {
+        setSelectedMatchId(detail.matchId);
+        setDiscoveryMode(false);
+        setActiveTab('chat');
+      }
+    };
+    window.addEventListener('resonance:select-match', handleSelectMatch);
+    return () => window.removeEventListener('resonance:select-match', handleSelectMatch);
+  }, []);
 
   // Load user's own profile & preferences
   useEffect(() => {
@@ -360,12 +381,17 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
       }));
   }, [swipes, poolProfiles, matchedUserIds, blockedUserIds]);
 
-  const activeMatch =
-    matches.find((m) => {
+  const visibleMatches = useMemo(() => {
+    return matches.filter((m) => {
       if (m.status === 'passed') return false;
       const otherId = m.userAId === uid ? m.userBId : m.userAId;
       return !blockedUserIds.has(otherId);
-    }) || null;
+    });
+  }, [matches, uid, blockedUserIds]);
+
+  const activeMatch = !discoveryMode
+    ? visibleMatches.find((m) => m.id === selectedMatchId) ?? visibleMatches[0] ?? null
+    : null;
 
   const activeMatchId = activeMatch?.id || null;
   const isUserA = activeMatch ? activeMatch.userAId === uid : true;
@@ -449,7 +475,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     if (
       !uid ||
       !matchesLoaded ||
-      activeMatch ||
+      visibleMatches.length > 0 ||
       candidatePreview ||
       !myProfile?.interviewCompleted ||
       !isEligibleAccount(myProfile) ||
@@ -464,7 +490,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
   }, [
     uid,
     matchesLoaded,
-    activeMatch,
+    visibleMatches.length,
     candidatePreview,
     myProfile,
     eligiblePoolCount,
@@ -666,7 +692,8 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
 
     const { candidate, similarityScore, rationale, highlights } = candidatePreview;
     const mySwipeId = `${uid}_${candidate.userId}`;
-    const reverseSwipeId = `${candidate.userId}_${uid}`;
+    const [userAId, userBId] = [uid, candidate.userId].sort();
+    const matchId = `match_${userAId}_${userBId}`;
 
     try {
       await runWithTokenRetry(() =>
@@ -680,16 +707,11 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
         }),
       );
 
-      // Condition 5: Mutual likes required before creating a match
-      const reverseSnap = await runWithTokenRetry(() =>
-        getDoc(doc(db, 'swipes', reverseSwipeId)),
+      const existingMatchSnap = await runWithTokenRetry(() =>
+        getDoc(doc(db, 'matches', matchId)),
       );
-      const reverseLiked =
-        reverseSnap.exists() && (reverseSnap.data() as UserSwipe).direction === 'like';
 
-      if (reverseLiked) {
-        const [userAId, userBId] = [uid, candidate.userId].sort();
-        const matchId = `match_${userAId}_${userBId}`;
+      if (!existingMatchSnap.exists()) {
         const profileA = userAId === uid ? myProfile : candidate;
         const profileB = userBId === uid ? myProfile : candidate;
 
@@ -710,22 +732,74 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
             updatedAt: serverTimestamp(),
           }),
         );
-        await deleteDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => {});
-        setWaitlistDoc(null);
-        setNotice(`Mutual match created with ${candidate.firstName}. Private chat is now unlocked.`);
-      } else {
-        setNotice(
-          `You liked ${candidate.firstName}. A match will only be created if ${candidate.firstName} likes you back.`,
-        );
       }
+
+      await deleteDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => {});
+      setWaitlistDoc(null);
       setCandidatePreview(null);
+      setSelectedMatchId(matchId);
+      setDiscoveryMode(false);
+      setActiveTab('chat');
+      setNotice(`Right-swiped ${candidate.firstName}! Private chat is now unlocked.`);
     } catch (err) {
       setError(
         formatFirestoreActionError(
           err,
           OperationType.WRITE,
-          `swipes/${mySwipeId}`,
-          'Unable to save like right now.',
+          `matches/${matchId}`,
+          'Unable to unlock match chat right now.',
+        ),
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleOpenChatFromLiked = async (swipe: UserSwipe, targetProfile: MatchProfile) => {
+    if (!myProfile || actionBusy) return;
+    setActionBusy(true);
+    setError(null);
+    setNotice(null);
+
+    const [userAId, userBId] = [uid, targetProfile.userId].sort();
+    const matchId = `match_${userAId}_${userBId}`;
+    const profileA = userAId === uid ? myProfile : targetProfile;
+    const profileB = userBId === uid ? myProfile : targetProfile;
+
+    try {
+      const existingSnap = await runWithTokenRetry(() => getDoc(doc(db, 'matches', matchId)));
+      if (!existingSnap.exists()) {
+        await runWithTokenRetry(() =>
+          setDoc(doc(db, 'matches', matchId), {
+            userAId,
+            userBId,
+            participants: [userAId, userBId],
+            partnerSnapshotA: buildPartnerSnapshot(profileA),
+            partnerSnapshotB: buildPartnerSnapshot(profileB),
+            similarityScore: 0.78,
+            rationale: `${myProfile.firstName} and ${targetProfile.firstName} connected via right-swipe liking.`,
+            highlights: ['Right-swipe chat unlocked', `${targetProfile.city} connection`],
+            aAccepted: true,
+            bAccepted: true,
+            status: 'mutual',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          }),
+        );
+      }
+      await deleteDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => {});
+      setWaitlistDoc(null);
+      setSelectedMatchId(matchId);
+      setDiscoveryMode(false);
+      setActiveTab('chat');
+      setNotice(`Private chat with ${targetProfile.firstName} is ready.`);
+    } catch (err) {
+      setError(
+        formatFirestoreActionError(
+          err,
+          OperationType.WRITE,
+          `swipes/${swipe.swipeId}`,
+          'Unable to open chat right now.',
         ),
       );
     } finally {
@@ -1102,6 +1176,64 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
           </div>
         )}
 
+        {visibleMatches.length > 0 && (
+          <div className="mb-8 p-4 bg-[#171e19] border-2 border-black nb-shadow-sm rounded-2xl flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-mono text-[11px] font-bold uppercase text-[#ffe17c] mr-1">
+                Chats ({visibleMatches.length})
+              </span>
+              {visibleMatches.map((m) => {
+                const mIsUserA = m.userAId === uid;
+                const otherUid = mIsUserA ? m.userBId : m.userAId;
+                const snap = mIsUserA ? m.partnerSnapshotB : m.partnerSnapshotA;
+                const otherPhoto =
+                  poolProfiles.find((p) => p.userId === otherUid)?.photoUrl || snap.photoUrl;
+                const selected = !discoveryMode && activeMatch?.id === m.id;
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedMatchId(m.id);
+                      setDiscoveryMode(false);
+                      setActiveTab('chat');
+                    }}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border-2 text-xs font-bold transition-all cursor-pointer ${
+                      selected
+                        ? 'bg-[#ffe17c] text-black border-[#ffe17c]'
+                        : 'bg-white text-black border-black hover:bg-[#b7c6c2]'
+                    }`}
+                  >
+                    <ProfileAvatar
+                      name={snap.firstName}
+                      photoUrl={otherPhoto}
+                      sizeClass="w-6 h-6"
+                      textClass="text-[10px]"
+                    />
+                    <span>{snap.firstName}</span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setDiscoveryMode((prev) => !prev);
+                setError(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border-2 border-black text-xs font-bold cursor-pointer ${
+                discoveryMode
+                  ? 'bg-[#ffe17c] text-black'
+                  : 'bg-[#b7c6c2] text-black hover:bg-[#ffe17c]'
+              }`}
+            >
+              <Compass className="w-3.5 h-3.5" />
+              <span>{discoveryMode ? 'Back to Active Chat' : 'Discover More Matches'}</span>
+            </button>
+          </div>
+        )}
+
         {!activeMatch ? (
           candidatePreview ? (
             <motion.div
@@ -1208,8 +1340,8 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                   </div>
 
                   <p className="text-[11px] font-bold text-black/75">
-                    A match is only created when both members like each other. Passed and blocked
-                    profiles never appear again.
+                    Swiping right unlocks private chat immediately with {candidatePreview.candidate.firstName}.
+                    Passed and blocked profiles never appear again.
                   </p>
                 </div>
               </div>
@@ -1838,7 +1970,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                         </div>
                         <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#ffe17c] border-2 border-black rounded-lg text-[11px] font-mono font-bold text-black">
                           <Heart className="w-3 h-3 fill-black" />
-                          <span>Liked · Awaiting Match</span>
+                          <span>{profile ? 'Liked · Ready to Chat' : 'Liked · Paused'}</span>
                         </span>
                       </div>
 
@@ -1855,17 +1987,29 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                         </>
                       ) : (
                         <p className="text-xs font-medium text-black/70 leading-relaxed">
-                          This member is currently paused. If they reactivate and like you back,
-                          your mutual match will unlock automatically.
+                          This member is currently paused. If they reactivate, you can open chat right away.
                         </p>
                       )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t-2 border-black/15">
                       <span className="text-[11px] font-bold text-black/65">
-                        Chat unlocks automatically when {displayName} likes you back.
+                        {profile
+                          ? `You liked ${displayName} — open private chat anytime.`
+                          : `Awaiting ${displayName} to reactivate.`}
                       </span>
                       <div className="flex items-center gap-2">
+                        {profile && (
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => handleOpenChatFromLiked(swipe, profile)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-black text-[#ffe17c] border-2 border-black rounded-lg text-xs font-bold hover:bg-[#ffe17c] hover:text-black transition-colors cursor-pointer disabled:opacity-50"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Open Chat</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={actionBusy}

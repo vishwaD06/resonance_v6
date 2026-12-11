@@ -12,7 +12,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { ArrowRight, Camera, CheckCircle2, RotateCcw, Send } from 'lucide-react';
+import { ArrowRight, Camera, CheckCircle2, Pencil, RotateCcw, Send, X } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { postApiJson } from '../lib/apiClient';
 import { db } from '../lib/firebase';
@@ -38,7 +38,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
   const [profile, setProfile] = useState<MatchProfile | null>(null);
   const [turns, setTurns] = useState<InterviewTurn[]>([]);
 
-  // Basics form state
+  // Basics & Edit Profile form state
   const [firstName, setFirstName] = useState('');
   const [ageInput, setAgeInput] = useState<string>('29');
   const [gender, setGender] = useState<GenderOption>('woman');
@@ -49,6 +49,12 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
   const [photoBusy, setPhotoBusy] = useState(false);
   const [photoNotice, setPhotoNotice] = useState<string | null>(null);
   const [basicsSaved, setBasicsSaved] = useState(false);
+  const [editingProfile, setEditingProfile] = useState(false);
+  const [savingProfileEdit, setSavingProfileEdit] = useState(false);
+  const [bioSummaryInput, setBioSummaryInput] = useState('');
+  const [commStyleInput, setCommStyleInput] = useState('');
+  const [lifestyleInput, setLifestyleInput] = useState('');
+  const [coreValuesInput, setCoreValuesInput] = useState('');
 
   // Interview interaction state
   const [draftReply, setDraftReply] = useState('');
@@ -82,6 +88,10 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           setOccupation(p.occupation);
           setRelationshipIntent(p.relationshipIntent);
           setPhotoUrl(p.photoUrl || '');
+          setBioSummaryInput(p.bioSummary || '');
+          setCommStyleInput(p.communicationStyle || '');
+          setLifestyleInput(p.lifestyleRhythm || '');
+          setCoreValuesInput((p.coreValues || []).join(', '));
           setBasicsSaved(true);
         } else if (active) {
           setFirstName(userAccount?.displayName || firebaseUser?.displayName || '');
@@ -481,6 +491,117 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
     }
   };
 
+  const openEditProfile = () => {
+    if (!profile) return;
+    setError(null);
+    setPhotoNotice(null);
+    setFirstName(profile.firstName);
+    setAgeInput(String(profile.age));
+    setGender(profile.gender === 'man' || profile.gender === 'woman' ? profile.gender : 'woman');
+    setCity(profile.city);
+    setOccupation(profile.occupation);
+    setRelationshipIntent(profile.relationshipIntent);
+    setPhotoUrl(profile.photoUrl || '');
+    setBioSummaryInput(profile.bioSummary || '');
+    setCommStyleInput(profile.communicationStyle || '');
+    setLifestyleInput(profile.lifestyleRhythm || '');
+    setCoreValuesInput((profile.coreValues || []).join(', '));
+    setEditingProfile(true);
+  };
+
+  const handleSaveProfileEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile || !uid) return;
+    setError(null);
+    setPhotoNotice(null);
+
+    const cleanFirstName = firstName.trim().slice(0, 40);
+    const cleanCity = city.trim().slice(0, 80);
+    const parsedAge = ageInput.trim() === '' ? NaN : Number(ageInput);
+
+    if (!cleanFirstName || !cleanCity || !Number.isFinite(parsedAge) || parsedAge < 18 || parsedAge > 99) {
+      setError('First name, city, and a valid age (18–99) are required.');
+      return;
+    }
+    if (!isValidProfilePhotoDataUrl(photoUrl)) {
+      setError('A dating profile picture is required.');
+      return;
+    }
+
+    const cleanAge = Math.round(parsedAge);
+    const cleanOccupation = occupation.trim().slice(0, 80);
+    const cleanBio = bioSummaryInput.trim().slice(0, 1200);
+    const cleanComm = commStyleInput.trim().slice(0, 400);
+    const cleanLifestyle = lifestyleInput.trim().slice(0, 400);
+    const cleanCoreValues = coreValuesInput
+      .split(',')
+      .map((s) => s.trim().slice(0, 60))
+      .filter(Boolean)
+      .slice(0, 10);
+
+    setSavingProfileEdit(true);
+    try {
+      await runWithTokenRetry(async () => {
+        await updateDoc(doc(db, 'profiles', uid), {
+          firstName: cleanFirstName,
+          age: cleanAge,
+          gender,
+          city: cleanCity,
+          occupation: cleanOccupation,
+          relationshipIntent,
+          photoUrl,
+          bioSummary: cleanBio,
+          communicationStyle: cleanComm,
+          lifestyleRhythm: cleanLifestyle,
+          coreValues: cleanCoreValues,
+          updatedAt: serverTimestamp(),
+        });
+
+        await updateDoc(doc(db, 'users', uid), {
+          displayName: cleanFirstName,
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+
+        const prefRef = doc(db, 'preferences', uid);
+        const prefSnap = await getDoc(prefRef);
+        if (prefSnap.exists()) {
+          await updateDoc(prefRef, {
+            preferredGenders: [gender === 'man' ? 'woman' : 'man'],
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+
+      setProfile({
+        ...profile,
+        firstName: cleanFirstName,
+        age: cleanAge,
+        gender,
+        city: cleanCity,
+        occupation: cleanOccupation,
+        relationshipIntent,
+        photoUrl,
+        bioSummary: cleanBio,
+        communicationStyle: cleanComm,
+        lifestyleRhythm: cleanLifestyle,
+        coreValues: cleanCoreValues,
+      });
+      setEditingProfile(false);
+      setPhotoNotice('Profile updated and synced with your matching preferences.');
+    } catch (err) {
+      setError(
+        formatFirestoreActionError(
+          err,
+          OperationType.UPDATE,
+          `profiles/${uid}`,
+          'Unable to save profile changes right now.',
+        ),
+      );
+    } finally {
+      setSavingProfileEdit(false);
+    }
+  };
+
   if (loading) {
     return (
       <div className="min-h-[calc(100vh-5rem)] bg-white py-14 px-6">
@@ -549,6 +670,14 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => (editingProfile ? setEditingProfile(false) : openEditProfile())}
+                  className="nb-btn-yellow inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold cursor-pointer"
+                >
+                  {editingProfile ? <X className="w-3.5 h-3.5" /> : <Pencil className="w-3.5 h-3.5" />}
+                  <span>{editingProfile ? 'Cancel Edit' : 'Edit Profile'}</span>
+                </button>
                 <label className="nb-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold cursor-pointer">
                   <Camera className="w-3.5 h-3.5" />
                   <span>
@@ -586,40 +715,244 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
               </div>
             </div>
 
-            <div className="grid md:grid-cols-2 gap-6">
-              <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
-                <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
-                  Editorial Portrait
-                </p>
-                <p className="text-sm font-medium text-black leading-relaxed mb-5">
-                  {profile.bioSummary}
-                </p>
-                <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1.5">
-                  Core Values
-                </p>
-                <p className="text-sm font-bold text-black">
-                  {profile.coreValues.join(' · ')}
-                </p>
-              </div>
-              <div className="space-y-4">
+            {editingProfile ? (
+              <form
+                onSubmit={handleSaveProfileEdit}
+                className="bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl p-6 space-y-5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-black pb-3">
+                  <div>
+                    <h3 className="font-display text-xl font-extrabold text-black">
+                      Edit Your Profile
+                    </h3>
+                    <p className="text-xs font-medium text-black/75">
+                      Update your photo, essentials, gender (auto-syncs Male ↔ Female matching), or portrait details.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="p-4 bg-white border-2 border-black rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="flex items-center gap-3.5">
+                    <ProfileAvatar
+                      name={firstName}
+                      photoUrl={photoUrl}
+                      sizeClass="w-16 h-16"
+                      textClass="text-xl"
+                    />
+                    <div>
+                      <p className="text-xs font-bold text-black">Dating Profile Photo</p>
+                      <p className="text-[11px] font-medium text-black/70">
+                        Visible only during 1-to-1 matching (never in Community Circles).
+                      </p>
+                    </div>
+                  </div>
+                  <label className="nb-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold cursor-pointer shrink-0">
+                    <Camera className="w-3.5 h-3.5" />
+                    <span>{photoBusy ? 'Processing...' : 'Replace Photo'}</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      disabled={photoBusy}
+                      onChange={(e) => void handlePhotoFileChange(e, false)}
+                      className="sr-only"
+                    />
+                  </label>
+                </div>
+
+                <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                  <div>
+                    <label htmlFor="edit-firstName" className="block text-xs font-bold text-black mb-1">
+                      First Name
+                    </label>
+                    <input
+                      id="edit-firstName"
+                      type="text"
+                      required
+                      value={firstName}
+                      onChange={(e) => setFirstName(e.target.value)}
+                      className="w-full px-3.5 py-2 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-age" className="block text-xs font-bold text-black mb-1">
+                      Age (18–99)
+                    </label>
+                    <input
+                      id="edit-age"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={2}
+                      required
+                      value={ageInput}
+                      onChange={(e) => setAgeInput(e.target.value.replace(/\D/g, '').slice(0, 2))}
+                      className="w-full px-3.5 py-2 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-gender" className="block text-xs font-bold text-black mb-1">
+                      Gender
+                    </label>
+                    <select
+                      id="edit-gender"
+                      value={gender}
+                      onChange={(e) => setGender(e.target.value as GenderOption)}
+                      className="w-full px-3.5 py-2 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none"
+                    >
+                      <option value="woman">Female</option>
+                      <option value="man">Male</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="edit-city" className="block text-xs font-bold text-black mb-1">
+                      City
+                    </label>
+                    <input
+                      id="edit-city"
+                      type="text"
+                      required
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
+                      className="w-full px-3.5 py-2 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-occupation" className="block text-xs font-bold text-black mb-1">
+                      Occupation or Craft
+                    </label>
+                    <input
+                      id="edit-occupation"
+                      type="text"
+                      value={occupation}
+                      onChange={(e) => setOccupation(e.target.value)}
+                      className="w-full px-3.5 py-2 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-intent" className="block text-xs font-bold text-black mb-1">
+                      Relationship Intent
+                    </label>
+                    <select
+                      id="edit-intent"
+                      value={relationshipIntent}
+                      onChange={(e) => setRelationshipIntent(e.target.value as RelationshipIntent)}
+                      className="w-full px-3.5 py-2 text-sm font-bold bg-white border-2 border-black rounded-xl focus:outline-none"
+                    >
+                      <option value="long-term">Long-term partnership</option>
+                      <option value="life-partner">Life partner</option>
+                      <option value="marriage">Marriage-minded</option>
+                      <option value="open-intentional">Open &amp; intentional</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="edit-bio" className="block text-xs font-bold text-black mb-1">
+                    Editorial Portrait / Bio Summary
+                  </label>
+                  <textarea
+                    id="edit-bio"
+                    rows={3}
+                    value={bioSummaryInput}
+                    onChange={(e) => setBioSummaryInput(e.target.value)}
+                    className="w-full px-3.5 py-2 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
+                  />
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-4">
+                  <div>
+                    <label htmlFor="edit-comm" className="block text-xs font-bold text-black mb-1">
+                      Communication Style
+                    </label>
+                    <input
+                      id="edit-comm"
+                      type="text"
+                      value={commStyleInput}
+                      onChange={(e) => setCommStyleInput(e.target.value)}
+                      className="w-full px-3.5 py-2 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="edit-lifestyle" className="block text-xs font-bold text-black mb-1">
+                      Lifestyle Rhythm
+                    </label>
+                    <input
+                      id="edit-lifestyle"
+                      type="text"
+                      value={lifestyleInput}
+                      onChange={(e) => setLifestyleInput(e.target.value)}
+                      className="w-full px-3.5 py-2 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="edit-values" className="block text-xs font-bold text-black mb-1">
+                    Core Values (comma-separated)
+                  </label>
+                  <input
+                    id="edit-values"
+                    type="text"
+                    value={coreValuesInput}
+                    onChange={(e) => setCoreValuesInput(e.target.value)}
+                    placeholder="e.g., Honesty, Curiosity, Family"
+                    className="w-full px-3.5 py-2 text-sm font-medium bg-white border-2 border-black rounded-xl focus:outline-none"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-end gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingProfile(false)}
+                    className="nb-btn-secondary px-4 py-2 text-xs font-bold cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingProfileEdit}
+                    className="nb-btn-primary px-5 py-2.5 text-xs font-bold cursor-pointer disabled:opacity-60"
+                  >
+                    {savingProfileEdit ? 'Saving Changes...' : 'Save Profile Changes'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="grid md:grid-cols-2 gap-6">
                 <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
-                  <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1.5">
-                    Communication Style
+                  <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                    Editorial Portrait
                   </p>
-                  <p className="text-sm font-medium text-black leading-relaxed">
-                    {profile.communicationStyle}
+                  <p className="text-sm font-medium text-black leading-relaxed mb-5">
+                    {profile.bioSummary}
+                  </p>
+                  <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1.5">
+                    Core Values
+                  </p>
+                  <p className="text-sm font-bold text-black">
+                    {profile.coreValues.join(' · ')}
                   </p>
                 </div>
-                <div className="bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl p-5">
-                  <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1.5">
-                    Lifestyle Rhythm
-                  </p>
-                  <p className="text-sm font-medium text-black leading-relaxed">
-                    {profile.lifestyleRhythm}
-                  </p>
+                <div className="space-y-4">
+                  <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
+                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1.5">
+                      Communication Style
+                    </p>
+                    <p className="text-sm font-medium text-black leading-relaxed">
+                      {profile.communicationStyle}
+                    </p>
+                  </div>
+                  <div className="bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl p-5">
+                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1.5">
+                      Lifestyle Rhythm
+                    </p>
+                    <p className="text-sm font-medium text-black leading-relaxed">
+                      {profile.lifestyleRhythm}
+                    </p>
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
 
             <div className="mt-6 pt-5 border-t-2 border-black flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <p className="text-xs font-bold text-black/80">
@@ -789,13 +1122,22 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
           /* Step 2: Live Multi-Turn Interview Canvas */
           !profile?.interviewCompleted && (
             <div className="bg-white border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden flex flex-col">
-              <div className="px-6 py-3.5 bg-[#171e19] text-white border-b-2 border-black flex items-center justify-between">
+              <div className="px-6 py-3.5 bg-[#171e19] text-white border-b-2 border-black flex flex-wrap items-center justify-between gap-3">
                 <span className="font-mono text-xs font-bold text-[#ffe17c]">
                   INTERVIEW_SESSION · {Math.min(userTurnCount + 1, 5)} OF 5
                 </span>
-                <span className="text-xs font-medium text-[#b7c6c2]">
-                  Speak practically · 4–5 high-signal questions
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="text-xs font-medium text-[#b7c6c2]">
+                    Speak practically · 4–5 high-signal questions
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setBasicsSaved(false)}
+                    className="px-2.5 py-1 bg-white text-black border border-black rounded-lg text-[11px] font-bold hover:bg-[#ffe17c] transition-colors cursor-pointer"
+                  >
+                    Edit Essentials
+                  </button>
+                </div>
               </div>
 
               <div className="p-6 space-y-5 max-h-[520px] overflow-y-auto bg-white">

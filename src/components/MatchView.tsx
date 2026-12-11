@@ -28,6 +28,7 @@ import {
   MessageSquare,
   Send,
   ShieldAlert,
+  Sparkles,
   Star,
   X,
 } from 'lucide-react';
@@ -41,7 +42,12 @@ import {
   runWithTokenRetry,
 } from '../lib/firestoreError';
 import { compressProfilePhoto, isValidProfilePhotoDataUrl } from '../lib/imageUpload';
-import { filterAndRankCandidates, isEligibleAccount } from '../lib/matchingMath';
+import {
+  computeSharedInterests,
+  filterAndRankCandidates,
+  isEligibleAccount,
+  RankedCandidate,
+} from '../lib/matchingMath';
 import { ProfileAvatar } from './ProfileAvatar';
 import {
   ChatMessage,
@@ -101,13 +107,16 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
   const [blocksOut, setBlocksOut] = useState<UserBlock[]>([]);
   const [blocksIn, setBlocksIn] = useState<UserBlock[]>([]);
   const [candidatePreview, setCandidatePreview] = useState<CandidatePreview | null>(null);
+  const initialSelectedFromNav =
+    typeof window !== 'undefined' ? window.sessionStorage.getItem('resonance_selected_match') : null;
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(() => {
     if (typeof window === 'undefined') return null;
     const saved = window.sessionStorage.getItem('resonance_selected_match');
     if (saved) window.sessionStorage.removeItem('resonance_selected_match');
     return saved;
   });
-  const [discoveryMode, setDiscoveryMode] = useState(false);
+  const [discoveryMode, setDiscoveryMode] = useState<boolean>(() => !initialSelectedFromNav);
+  const [reversePassedIds, setReversePassedIds] = useState<Set<string>>(new Set());
   const [activeTab, setActiveTab] = useState<'chat' | 'concierge' | 'feedback'>('chat');
 
   const [findingMatch, setFindingMatch] = useState(false);
@@ -304,12 +313,39 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
       (snap) => {
         const pool = snap.docs.map((d) => d.data() as MatchProfile);
         setPoolProfiles(pool);
-        const ranked = filterAndRankCandidates(myProfile, myPrefs, pool, new Set(), {
+        const ranked = filterAndRankCandidates(myProfile, myPrefs, pool, reversePassedIds, {
           blockedUserIds,
           swipedUserIds,
           matchedUserIds,
         });
         setEligiblePoolCount(ranked.length);
+
+        void Promise.all(
+          ranked.slice(0, 20).map(async (c) => {
+            try {
+              const revSnap = await getDoc(doc(db, 'swipes', `${c.userId}_${uid}`));
+              const revData = revSnap.exists() ? (revSnap.data() as UserSwipe) : null;
+              return revData?.direction === 'pass' ? c.userId : null;
+            } catch {
+              return null;
+            }
+          }),
+        ).then((passedList) => {
+          const found = passedList.filter((id): id is string => Boolean(id));
+          if (found.length > 0) {
+            setReversePassedIds((prev) => {
+              const next = new Set(prev);
+              let changed = false;
+              for (const id of found) {
+                if (!next.has(id)) {
+                  next.add(id);
+                  changed = true;
+                }
+              }
+              return changed ? next : prev;
+            });
+          }
+        });
 
         const myMinAge = Math.max(18, myPrefs?.minAge ?? myProfile.prefMinAge ?? 18);
         const myMaxAge = Math.min(99, myPrefs?.maxAge ?? myProfile.prefMaxAge ?? 99);
@@ -363,23 +399,51 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
       (err) => handleFirestoreError(err, OperationType.LIST, 'profiles'),
     );
     return () => unsub();
-  }, [uid, myProfile, myPrefs, blockedUserIds, swipedUserIds, matchedUserIds, swipes]);
+  }, [uid, myProfile, myPrefs, blockedUserIds, swipedUserIds, matchedUserIds, swipes, reversePassedIds]);
 
-  const pendingLikedEntries = useMemo(() => {
+  const suggestedCandidates = useMemo<RankedCandidate[]>(() => {
+    if (!myProfile?.interviewCompleted) return [];
+    return filterAndRankCandidates(myProfile, myPrefs, poolProfiles, reversePassedIds, {
+      blockedUserIds,
+      swipedUserIds,
+      matchedUserIds,
+    });
+  }, [
+    myProfile,
+    myPrefs,
+    poolProfiles,
+    reversePassedIds,
+    blockedUserIds,
+    swipedUserIds,
+    matchedUserIds,
+  ]);
+
+  const allLikedEntries = useMemo(() => {
     const profileMap = new Map(poolProfiles.map((p) => [p.userId, p]));
+    const matchByPartnerId = new Map<string, CuratedMatch>();
+    for (const m of matches) {
+      if (m.status === 'passed') continue;
+      const otherId = m.userAId === uid ? m.userBId : m.userAId;
+      matchByPartnerId.set(otherId, m);
+    }
     return swipes
-      .filter(
-        (s) =>
-          s.direction === 'like' &&
-          !matchedUserIds.has(s.toUserId) &&
-          !blockedUserIds.has(s.toUserId),
-      )
+      .filter((s) => s.direction === 'like' && !blockedUserIds.has(s.toUserId))
       .sort((a, b) => toMs(b.updatedAt) - toMs(a.updatedAt))
-      .map((swipe) => ({
-        swipe,
-        profile: profileMap.get(swipe.toUserId) || null,
-      }));
-  }, [swipes, poolProfiles, matchedUserIds, blockedUserIds]);
+      .map((swipe) => {
+        const liveProfile = profileMap.get(swipe.toUserId) || null;
+        const matchDoc = matchByPartnerId.get(swipe.toUserId) || null;
+        const sharedInterests =
+          myProfile && liveProfile
+            ? computeSharedInterests(myProfile, liveProfile).sharedInterests
+            : [];
+        return {
+          swipe,
+          profile: liveProfile,
+          matchDoc,
+          sharedInterests,
+        };
+      });
+  }, [swipes, poolProfiles, matches, uid, blockedUserIds, myProfile]);
 
   const visibleMatches = useMemo(() => {
     return matches.filter((m) => {
@@ -591,7 +655,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
       );
 
       const shortlist = reverseChecks.filter(
-        (c): c is MatchProfile & { similarityScore: number } => c !== null,
+        (c): c is RankedCandidate => c !== null,
       );
       setEligiblePoolCount(shortlist.length);
 
@@ -684,13 +748,37 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     }
   };
 
-  const handleLikeCandidate = async () => {
-    if (!myProfile || !candidatePreview || actionBusy) return;
+  const handleLikeCandidate = async (directTarget?: {
+    candidate: MatchProfile;
+    similarityScore?: number;
+    rationale?: string;
+    highlights?: string[];
+    sharedInterests?: string[];
+  }) => {
+    const chosenTarget = directTarget ?? candidatePreview;
+    if (!myProfile || !chosenTarget || actionBusy) return;
     setActionBusy(true);
     setError(null);
     setNotice(null);
 
-    const { candidate, similarityScore, rationale, highlights } = candidatePreview;
+    const candidate = chosenTarget.candidate;
+    const computed = computeSharedInterests(myProfile, candidate);
+    const sharedList = directTarget?.sharedInterests?.length
+      ? directTarget.sharedInterests
+      : computed.sharedInterests;
+    const similarityScore = Number.isFinite(chosenTarget.similarityScore)
+      ? Math.max(-1, Math.min(1, Number(chosenTarget.similarityScore)))
+      : 0.78;
+    const rationale =
+      chosenTarget.rationale?.trim() ||
+      (sharedList.length > 0
+        ? `${myProfile.firstName} and ${candidate.firstName} share aligned interests (${sharedList.slice(0, 3).join(', ')}).`
+        : `${myProfile.firstName} and ${candidate.firstName} connected from curated discovery.`);
+    const highlights =
+      chosenTarget.highlights && chosenTarget.highlights.length > 0
+        ? chosenTarget.highlights.slice(0, 6)
+        : (sharedList.length > 0 ? sharedList.slice(0, 4) : [`${candidate.city} connection`]);
+
     const mySwipeId = `${uid}_${candidate.userId}`;
     const [userAId, userBId] = [uid, candidate.userId].sort();
     const matchId = `match_${userAId}_${userBId}`;
@@ -723,7 +811,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
             partnerSnapshotA: buildPartnerSnapshot(profileA),
             partnerSnapshotB: buildPartnerSnapshot(profileB),
             similarityScore,
-            rationale,
+            rationale: rationale.slice(0, 1500),
             highlights,
             aAccepted: true,
             bAccepted: true,
@@ -736,11 +824,14 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
 
       await deleteDoc(doc(db, 'waitlist', `wait_${uid}`)).catch(() => {});
       setWaitlistDoc(null);
-      setCandidatePreview(null);
+      if (candidatePreview?.candidate.userId === candidate.userId) {
+        setCandidatePreview(null);
+      }
       setSelectedMatchId(matchId);
       setDiscoveryMode(false);
       setActiveTab('chat');
       setNotice(`Right-swiped ${candidate.firstName}! Private chat is now unlocked.`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       setError(
         formatFirestoreActionError(
@@ -755,8 +846,21 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     }
   };
 
-  const handleOpenChatFromLiked = async (swipe: UserSwipe, targetProfile: MatchProfile) => {
+  const handleOpenChatFromLiked = async (
+    swipe: UserSwipe,
+    targetProfile: MatchProfile | null,
+    existingMatchDoc?: CuratedMatch | null,
+  ) => {
     if (!myProfile || actionBusy) return;
+    if (existingMatchDoc) {
+      setSelectedMatchId(existingMatchDoc.id);
+      setDiscoveryMode(false);
+      setActiveTab('chat');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    if (!targetProfile) return;
+
     setActionBusy(true);
     setError(null);
     setNotice(null);
@@ -765,6 +869,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     const matchId = `match_${userAId}_${userBId}`;
     const profileA = userAId === uid ? myProfile : targetProfile;
     const profileB = userBId === uid ? myProfile : targetProfile;
+    const { sharedInterests } = computeSharedInterests(myProfile, targetProfile);
 
     try {
       const existingSnap = await runWithTokenRetry(() => getDoc(doc(db, 'matches', matchId)));
@@ -778,7 +883,10 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
             partnerSnapshotB: buildPartnerSnapshot(profileB),
             similarityScore: 0.78,
             rationale: `${myProfile.firstName} and ${targetProfile.firstName} connected via right-swipe liking.`,
-            highlights: ['Right-swipe chat unlocked', `${targetProfile.city} connection`],
+            highlights:
+              sharedInterests.length > 0
+                ? sharedInterests.slice(0, 4)
+                : ['Right-swipe chat unlocked', `${targetProfile.city} connection`],
             aAccepted: true,
             bAccepted: true,
             status: 'mutual',
@@ -793,6 +901,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
       setDiscoveryMode(false);
       setActiveTab('chat');
       setNotice(`Private chat with ${targetProfile.firstName} is ready.`);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
     } catch (err) {
       setError(
         formatFirestoreActionError(
@@ -807,13 +916,13 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     }
   };
 
-  const handlePassCandidate = async () => {
-    if (!candidatePreview || actionBusy) return;
+  const handlePassCandidate = async (directCandidate?: MatchProfile) => {
+    const candidate = directCandidate ?? candidatePreview?.candidate;
+    if (!candidate || actionBusy) return;
     setActionBusy(true);
     setError(null);
     setNotice(null);
 
-    const { candidate } = candidatePreview;
     const mySwipeId = `${uid}_${candidate.userId}`;
     try {
       await runWithTokenRetry(() =>
@@ -826,7 +935,9 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
           updatedAt: serverTimestamp(),
         }),
       );
-      setCandidatePreview(null);
+      if (candidatePreview?.candidate.userId === candidate.userId) {
+        setCandidatePreview(null);
+      }
       setNotice(`Passed on ${candidate.firstName}. They won't be shown again.`);
     } catch (err) {
       setError(
@@ -842,19 +953,32 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
     }
   };
 
-  const handleWithdrawLike = async (swipe: UserSwipe, labelName: string) => {
+  const handleWithdrawLike = async (
+    swipe: UserSwipe,
+    labelName: string,
+    existingMatchDoc?: CuratedMatch | null,
+  ) => {
     if (actionBusy) return;
     setActionBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await runWithTokenRetry(() =>
-        updateDoc(doc(db, 'swipes', swipe.swipeId), {
+      await runWithTokenRetry(async () => {
+        await updateDoc(doc(db, 'swipes', swipe.swipeId), {
           direction: 'pass',
           updatedAt: serverTimestamp(),
-        }),
-      );
-      setNotice(`Removed ${labelName} from your Likes Sent.`);
+        });
+        if (existingMatchDoc && existingMatchDoc.status !== 'passed') {
+          await updateDoc(doc(db, 'matches', existingMatchDoc.id), {
+            status: 'passed',
+            updatedAt: serverTimestamp(),
+          });
+        }
+      });
+      if (selectedMatchId === existingMatchDoc?.id) {
+        setSelectedMatchId(null);
+      }
+      setNotice(`Removed ${labelName} from your liked profiles.`);
     } catch (err) {
       setError(
         formatFirestoreActionError(
@@ -1176,333 +1300,484 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
           </div>
         )}
 
-        {visibleMatches.length > 0 && (
+        {(visibleMatches.length > 0 || suggestedCandidates.length > 0) && (
           <div className="mb-8 p-4 bg-[#171e19] border-2 border-black nb-shadow-sm rounded-2xl flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2.5">
-              <span className="font-mono text-[11px] font-bold uppercase text-[#ffe17c] mr-1">
-                Chats ({visibleMatches.length})
-              </span>
-              {visibleMatches.map((m) => {
-                const mIsUserA = m.userAId === uid;
-                const otherUid = mIsUserA ? m.userBId : m.userAId;
-                const snap = mIsUserA ? m.partnerSnapshotB : m.partnerSnapshotA;
-                const otherPhoto =
-                  poolProfiles.find((p) => p.userId === otherUid)?.photoUrl || snap.photoUrl;
-                const selected = !discoveryMode && activeMatch?.id === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedMatchId(m.id);
-                      setDiscoveryMode(false);
-                      setActiveTab('chat');
-                    }}
-                    className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border-2 text-xs font-bold transition-all cursor-pointer ${
-                      selected
-                        ? 'bg-[#ffe17c] text-black border-[#ffe17c]'
-                        : 'bg-white text-black border-black hover:bg-[#b7c6c2]'
-                    }`}
-                  >
-                    <ProfileAvatar
-                      name={snap.firstName}
-                      photoUrl={otherPhoto}
-                      sizeClass="w-6 h-6"
-                      textClass="text-[10px]"
-                    />
-                    <span>{snap.firstName}</span>
-                  </button>
-                );
-              })}
+              <button
+                type="button"
+                onClick={() => {
+                  setDiscoveryMode(true);
+                  setError(null);
+                }}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border-2 text-xs font-bold transition-all cursor-pointer ${
+                  discoveryMode || !activeMatch
+                    ? 'bg-[#ffe17c] text-black border-[#ffe17c]'
+                    : 'bg-[#b7c6c2] text-black border-black hover:bg-[#ffe17c]'
+                }`}
+              >
+                <Compass className="w-3.5 h-3.5" />
+                <span>Suggested Profiles ({suggestedCandidates.length})</span>
+              </button>
+
+              {visibleMatches.length > 0 && (
+                <>
+                  <span className="font-mono text-[11px] font-bold uppercase text-[#ffe17c] ml-1">
+                    Chats ({visibleMatches.length}):
+                  </span>
+                  {visibleMatches.map((m) => {
+                    const mIsUserA = m.userAId === uid;
+                    const otherUid = mIsUserA ? m.userBId : m.userAId;
+                    const snap = mIsUserA ? m.partnerSnapshotB : m.partnerSnapshotA;
+                    const otherPhoto =
+                      poolProfiles.find((p) => p.userId === otherUid)?.photoUrl || snap.photoUrl;
+                    const selected = !discoveryMode && activeMatch?.id === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        onClick={() => {
+                          setSelectedMatchId(m.id);
+                          setDiscoveryMode(false);
+                          setActiveTab('chat');
+                        }}
+                        className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl border-2 text-xs font-bold transition-all cursor-pointer ${
+                          selected
+                            ? 'bg-[#ffe17c] text-black border-[#ffe17c]'
+                            : 'bg-white text-black border-black hover:bg-[#b7c6c2]'
+                        }`}
+                      >
+                        <ProfileAvatar
+                          name={snap.firstName}
+                          photoUrl={otherPhoto}
+                          sizeClass="w-6 h-6"
+                          textClass="text-[10px]"
+                        />
+                        <span>{snap.firstName}</span>
+                      </button>
+                    );
+                  })}
+                </>
+              )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setDiscoveryMode((prev) => !prev);
-                setError(null);
-              }}
-              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border-2 border-black text-xs font-bold cursor-pointer ${
-                discoveryMode
-                  ? 'bg-[#ffe17c] text-black'
-                  : 'bg-[#b7c6c2] text-black hover:bg-[#ffe17c]'
-              }`}
-            >
-              <Compass className="w-3.5 h-3.5" />
-              <span>{discoveryMode ? 'Back to Active Chat' : 'Discover More Matches'}</span>
-            </button>
+            {suggestedCandidates.length > 0 && (
+              <button
+                type="button"
+                disabled={findingMatch}
+                onClick={handleFindMatch}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border-2 border-black bg-white text-black hover:bg-[#ffe17c] text-xs font-bold cursor-pointer disabled:opacity-60"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{findingMatch ? 'Analyzing...' : 'AI Top Match Spotlight'}</span>
+              </button>
+            )}
           </div>
         )}
 
         {!activeMatch ? (
-          candidatePreview ? (
-            <motion.div
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
-              className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl p-8"
-            >
-              <div className="flex flex-col md:flex-row md:items-start justify-between gap-6 pb-6 border-b-2 border-black">
-                <div className="flex flex-col sm:flex-row sm:items-center gap-5">
-                  <ProfileAvatar
-                    name={candidatePreview.candidate.firstName}
-                    photoUrl={candidatePreview.candidate.photoUrl}
-                    sizeClass="w-28 h-28 sm:w-32 sm:h-32"
-                    textClass="text-4xl"
-                  />
-                  <div>
-                    <p className="font-mono text-xs font-bold text-black/80 mb-2">
-                      <span>{candidatePreview.candidate.city}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span className="tabular-nums">Age {candidatePreview.candidate.age}</span>
-                      <span aria-hidden="true"> · </span>
-                      <span>{candidatePreview.candidate.occupation || 'Member'}</span>
-                    </p>
-                    <h2 className="font-display text-4xl font-extrabold tracking-tight text-black">
-                      {candidatePreview.candidate.firstName}
-                    </h2>
-                    {!candidatePreview.candidate.photoUrl && (
-                      <p className="text-[11px] font-mono font-bold text-black/70 mt-1.5">
-                        Member has not uploaded a photo yet
-                      </p>
-                    )}
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={() => handleBlockUser(candidatePreview.candidate.userId)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer self-start"
-                >
-                  <Ban className="w-3.5 h-3.5" />
-                  <span>Block Profile</span>
-                </button>
-              </div>
-
-              <div className="grid md:grid-cols-12 gap-8 pt-6">
-                <div className="md:col-span-7 space-y-5">
-                  <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
-                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
-                      Why You Could Match
-                    </p>
-                    <p className="text-base font-medium text-black leading-relaxed">
-                      {candidatePreview.rationale}
-                    </p>
-                  </div>
-
-                  <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
-                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
-                      About {candidatePreview.candidate.firstName}
-                    </p>
-                    <p className="text-sm font-medium text-black/85 leading-relaxed">
-                      {candidatePreview.candidate.bioSummary}
-                    </p>
-                  </div>
-                </div>
-
-                <div className="md:col-span-5 space-y-5">
-                  <div className="bg-[#b7c6c2] border-2 border-black nb-shadow-sm rounded-xl p-5">
-                    <p className="font-mono text-xs font-bold uppercase text-black/75 mb-3">
-                      Alignment Notes
-                    </p>
-                    <ul className="space-y-2.5 text-sm font-bold text-black">
-                      {candidatePreview.highlights.map((h, i) => (
-                        <li key={i} className="leading-snug">
-                          0{i + 1}. {h}
-                        </li>
-                      ))}
-                    </ul>
-                    <p className="mt-4 pt-3 border-t-2 border-black text-xs font-bold text-black/85">
-                      Core values: {candidatePreview.candidate.coreValues.join(' · ')}
-                    </p>
-                  </div>
-
-                  <div className="flex gap-3">
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={handleLikeCandidate}
-                      className="nb-btn-primary flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold disabled:opacity-60 cursor-pointer"
-                    >
-                      <Heart className="w-4 h-4" />
-                      <span>Like (Swipe Right)</span>
-                    </button>
-                    <button
-                      type="button"
-                      disabled={actionBusy}
-                      onClick={handlePassCandidate}
-                      className="nb-btn-secondary inline-flex items-center justify-center gap-1.5 px-4 py-3 text-sm font-bold disabled:opacity-60 cursor-pointer"
-                    >
-                      <X className="w-4 h-4" />
-                      <span>Pass</span>
-                    </button>
-                  </div>
-
-                  <p className="text-[11px] font-bold text-black/75">
-                    Swiping right unlocks private chat immediately with {candidatePreview.candidate.firstName}.
-                    Passed and blocked profiles never appear again.
-                  </p>
-                </div>
-              </div>
-            </motion.div>
-          ) : (
-            <div className="space-y-6">
-              {onWaitlist && waitlistDoc && (
-                <div
-                  className={`border-2 border-black nb-shadow-sm rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-5 ${
-                    eligiblePoolCount && eligiblePoolCount > 0 ? 'bg-[#ffe17c]' : 'bg-[#b7c6c2]'
-                  }`}
-                >
-                  <div className="space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Clock className="w-4 h-4 text-black shrink-0" />
-                      <span className="font-mono text-xs font-bold uppercase text-black">
-                        {eligiblePoolCount && eligiblePoolCount > 0
-                          ? 'Waiting List · Compatible Match Ready!'
-                          : 'Waiting List Status · Active'}
+          <div className="space-y-8">
+            {candidatePreview && (
+              <motion.div
+                initial={{ opacity: 0, y: 14 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+                className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl p-8"
+              >
+                <div className="flex flex-col md:flex-row md:items-start justify-between gap-6 pb-6 border-b-2 border-black">
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                    <ProfileAvatar
+                      name={candidatePreview.candidate.firstName}
+                      photoUrl={candidatePreview.candidate.photoUrl}
+                      sizeClass="w-28 h-28 sm:w-32 sm:h-32"
+                      textClass="text-4xl"
+                    />
+                    <div>
+                      <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 bg-black text-[#ffe17c] rounded-md font-mono text-[10px] font-bold uppercase mb-2">
+                        <Sparkles className="w-3 h-3" />
+                        <span>AI Top Match Spotlight</span>
                       </span>
+                      <p className="font-mono text-xs font-bold text-black/80 mb-1.5">
+                        <span>{candidatePreview.candidate.city}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span className="tabular-nums">Age {candidatePreview.candidate.age}</span>
+                        <span aria-hidden="true"> · </span>
+                        <span>{candidatePreview.candidate.occupation || 'Member'}</span>
+                      </p>
+                      <h2 className="font-display text-4xl font-extrabold tracking-tight text-black">
+                        {candidatePreview.candidate.firstName}
+                      </h2>
                     </div>
-                    <p className="text-sm font-extrabold text-black">
-                      {waitlistDoc.name} · {waitlistDoc.city}
-                    </p>
-                    <p className="text-xs font-medium text-black/80 max-w-2xl leading-relaxed">
-                      {eligiblePoolCount && eligiblePoolCount > 0
-                        ? `${eligiblePoolCount} eligible member${eligiblePoolCount === 1 ? '' : 's'} now match your filters. Click Find My Curated Match below to review your introduction.`
-                        : 'No compatible match is available right now. Whenever a matching member joins or likes you back, you will be alerted in the top Notification Bell and here on Matches.'}
-                    </p>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-                    {typeof window !== 'undefined' &&
-                      'Notification' in window &&
-                      browserPerm !== 'granted' && (
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            const perm = await window.Notification.requestPermission();
-                            setBrowserPerm(perm);
-                          }}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-black text-[#ffe17c] border-2 border-black rounded-xl text-xs font-bold cursor-pointer"
-                        >
-                          <Bell className="w-3.5 h-3.5" />
-                          <span>Enable Browser Alerts</span>
-                        </button>
-                      )}
-                    {browserPerm === 'granted' && (
-                      <span className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border-2 border-black rounded-xl text-xs font-bold text-[#1E6B4B]">
-                        <Bell className="w-3.5 h-3.5" />
-                        <span>Browser Alerts On</span>
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      disabled={leavingWaitlist}
-                      onClick={async () => {
-                        setLeavingWaitlist(true);
-                        try {
-                          await deleteDoc(doc(db, 'waitlist', `wait_${uid}`));
-                          setWaitlistDoc(null);
-                          setNotice('Removed your profile from the Waiting List.');
-                        } catch (err) {
-                          setError(
-                            formatFirestoreActionError(
-                              err,
-                              OperationType.DELETE,
-                              `waitlist/wait_${uid}`,
-                              'Unable to leave Waiting List right now.',
-                            ),
-                          );
-                        } finally {
-                          setLeavingWaitlist(false);
-                        }
-                      }}
-                      className="px-3.5 py-2 bg-white border-2 border-black rounded-xl text-xs font-bold text-black hover:bg-black hover:text-white transition-colors cursor-pointer disabled:opacity-60"
-                    >
-                      {leavingWaitlist ? 'Removing...' : 'Leave Waiting List'}
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => handleBlockUser(candidatePreview.candidate.userId)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white border-2 border-black nb-shadow-sm rounded-xl text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer self-start"
+                  >
+                    <Ban className="w-3.5 h-3.5" />
+                    <span>Block Profile</span>
+                  </button>
                 </div>
-              )}
 
-              <div className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden grid md:grid-cols-12">
-                <div className="md:col-span-5 bg-[#b7c6c2] border-b-2 md:border-b-0 md:border-r-2 border-black">
-                  <img
-                    src="/src/assets/images/match_courtyard_ambient_1795982461500.jpg"
-                    alt="Sunlit plaster courtyard with terracotta planter"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover min-h-[260px]"
-                  />
-                </div>
-                <div className="md:col-span-7 p-8 flex flex-col justify-center">
-                  <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
-                    Ready for Discovery
-                  </p>
-                  <h2 className="font-display text-3xl font-extrabold tracking-tight text-black mb-3">
-                    Run your compatibility search
-                  </h2>
-                  <p className="text-sm font-medium text-black/80 leading-relaxed mb-4">
-                    Every candidate passes 8 deterministic eligibility gates first (Male ↔ Female,
-                    18+, mutual age range, active account status, excluding blocked, swiped, and
-                    already matched profiles), then Groq ranks your strongest fit. If no match is
-                    available yet, your profile automatically moves to the Waiting List.
-                  </p>
-                  {eligiblePoolCount !== null && (
-                    <div className="mb-5 space-y-2.5">
-                      <p className="font-mono text-xs font-bold text-black/80 tabular-nums">
-                        {eligiblePoolCount === 0
-                          ? onWaitlist
-                            ? '0 new unswiped matches right now — your profile is queued on the Waiting List.'
-                            : '0 eligible unswiped members match all filters right now.'
-                          : `${eligiblePoolCount} eligible verified member${eligiblePoolCount === 1 ? '' : 's'} currently available`}
+                <div className="grid md:grid-cols-12 gap-8 pt-6">
+                  <div className="md:col-span-7 space-y-5">
+                    <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
+                      <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                        Why You Could Match
                       </p>
+                      <p className="text-base font-medium text-black leading-relaxed">
+                        {candidatePreview.rationale}
+                      </p>
+                    </div>
 
-                      {eligiblePoolCount === 0 && poolBreakdown && (
-                        <div className="p-3.5 rounded-xl bg-white border-2 border-black text-xs space-y-1.5">
-                          <p className="font-bold text-black">
-                            Active profile: {myProfile.firstName} (Age {myProfile.age},{' '}
-                            {myProfile.gender === 'man' ? 'Male' : 'Female'}) · Your age filter:{' '}
-                            {Math.max(18, myPrefs?.minAge ?? myProfile.prefMinAge ?? 18)}–
-                            {Math.min(99, myPrefs?.maxAge ?? myProfile.prefMaxAge ?? 99)}
-                          </p>
-                          <p className="font-medium text-black/80">
-                            {poolBreakdown.likedWaiting > 0
-                              ? `${poolBreakdown.likedWaiting} Like${poolBreakdown.likedWaiting === 1 ? '' : 's'} already sent — awaiting their like back to unlock chat.`
-                              : poolBreakdown.outsideMyAge > 0
-                                ? `${poolBreakdown.outsideMyAge} active member${poolBreakdown.outsideMyAge === 1 ? '' : 's'} outside your selected age range.`
-                                : poolBreakdown.outsideTheirAge > 0
-                                  ? `${poolBreakdown.outsideTheirAge} active member${poolBreakdown.outsideTheirAge === 1 ? '' : 's'} have an age range that excludes age ${myProfile.age}.`
-                                  : poolBreakdown.passedOrBlocked > 0
-                                    ? `${poolBreakdown.passedOrBlocked} profile${poolBreakdown.passedOrBlocked === 1 ? '' : 's'} already passed or blocked.`
-                                    : `${poolBreakdown.oppositeGenderActive} opposite-gender active profiles in pool right now.`}
-                          </p>
-                          {onGoToPreferences && poolBreakdown.outsideMyAge > 0 && (
+                    <div className="bg-white border-2 border-black nb-shadow-sm rounded-xl p-5">
+                      <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                        About {candidatePreview.candidate.firstName}
+                      </p>
+                      <p className="text-sm font-medium text-black/85 leading-relaxed">
+                        {candidatePreview.candidate.bioSummary}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="md:col-span-5 space-y-5">
+                    <div className="bg-[#b7c6c2] border-2 border-black nb-shadow-sm rounded-xl p-5">
+                      <p className="font-mono text-xs font-bold uppercase text-black/75 mb-3">
+                        Alignment Notes
+                      </p>
+                      <ul className="space-y-2.5 text-sm font-bold text-black">
+                        {candidatePreview.highlights.map((h, i) => (
+                          <li key={i} className="leading-snug">
+                            0{i + 1}. {h}
+                          </li>
+                        ))}
+                      </ul>
+                      <p className="mt-4 pt-3 border-t-2 border-black text-xs font-bold text-black/85">
+                        Core values: {candidatePreview.candidate.coreValues.join(' · ')}
+                      </p>
+                    </div>
+
+                    <div className="flex gap-3">
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleLikeCandidate()}
+                        className="nb-btn-primary flex-1 inline-flex items-center justify-center gap-2 px-4 py-3 text-sm font-bold disabled:opacity-60 cursor-pointer"
+                      >
+                        <Heart className="w-4 h-4" />
+                        <span>Like (Swipe Right)</span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handlePassCandidate()}
+                        className="nb-btn-secondary inline-flex items-center justify-center gap-1.5 px-4 py-3 text-sm font-bold disabled:opacity-60 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                        <span>Pass</span>
+                      </button>
+                    </div>
+
+                    <p className="text-[11px] font-bold text-black/75">
+                      Swiping right unlocks private chat immediately with {candidatePreview.candidate.firstName}.
+                      Passed and blocked profiles never appear again.
+                    </p>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+
+            {onWaitlist && waitlistDoc && suggestedCandidates.length === 0 && (
+              <div className="border-2 border-black nb-shadow-sm rounded-2xl p-6 flex flex-col md:flex-row md:items-center justify-between gap-5 bg-[#b7c6c2]">
+                <div className="space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Clock className="w-4 h-4 text-black shrink-0" />
+                    <span className="font-mono text-xs font-bold uppercase text-black">
+                      Waiting List Status · Active
+                    </span>
+                  </div>
+                  <p className="text-sm font-extrabold text-black">
+                    {waitlistDoc.name} · {waitlistDoc.city}
+                  </p>
+                  <p className="text-xs font-medium text-black/80 max-w-2xl leading-relaxed">
+                    No compatible unswiped profile is available right now. Whenever a matching member joins, you will be alerted in the top Notification Bell and here on Matches.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                  {typeof window !== 'undefined' &&
+                    'Notification' in window &&
+                    browserPerm !== 'granted' && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const perm = await window.Notification.requestPermission();
+                          setBrowserPerm(perm);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-black text-[#ffe17c] border-2 border-black rounded-xl text-xs font-bold cursor-pointer"
+                      >
+                        <Bell className="w-3.5 h-3.5" />
+                        <span>Enable Browser Alerts</span>
+                      </button>
+                    )}
+                  {browserPerm === 'granted' && (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-2 bg-white border-2 border-black rounded-xl text-xs font-bold text-[#1E6B4B]">
+                      <Bell className="w-3.5 h-3.5" />
+                      <span>Browser Alerts On</span>
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    disabled={leavingWaitlist}
+                    onClick={async () => {
+                      setLeavingWaitlist(true);
+                      try {
+                        await deleteDoc(doc(db, 'waitlist', `wait_${uid}`));
+                        setWaitlistDoc(null);
+                        setNotice('Removed your profile from the Waiting List.');
+                      } catch (err) {
+                        setError(
+                          formatFirestoreActionError(
+                            err,
+                            OperationType.DELETE,
+                            `waitlist/wait_${uid}`,
+                            'Unable to leave Waiting List right now.',
+                          ),
+                        );
+                      } finally {
+                        setLeavingWaitlist(false);
+                      }
+                    }}
+                    className="px-3.5 py-2 bg-white border-2 border-black rounded-xl text-xs font-bold text-black hover:bg-black hover:text-white transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    {leavingWaitlist ? 'Removing...' : 'Leave Waiting List'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {suggestedCandidates.length > 0 ? (
+              <section className="space-y-5">
+                <div className="flex flex-wrap items-end justify-between gap-3">
+                  <div>
+                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1">
+                      Ranked by Matched Interests &amp; Compatibility
+                    </p>
+                    <h2 className="font-display text-3xl font-extrabold tracking-tight text-black">
+                      Suggested Profiles for You ({suggestedCandidates.length})
+                    </h2>
+                  </div>
+                  <span className="px-3.5 py-1.5 bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black">
+                    Swipe Right to Unlock Chat
+                  </span>
+                </div>
+
+                <div className="grid md:grid-cols-2 gap-6">
+                  {suggestedCandidates.map((cand, index) => {
+                    const matchPct = Math.min(99, Math.max(55, Math.round(cand.interestScore * 100)));
+                    const isTopSuggestion = index === 0;
+                    return (
+                      <motion.div
+                        key={cand.userId}
+                        initial={{ opacity: 0, y: 12 }}
+                        animate={{ opacity: 1, y: 0 }}
+                        transition={{ duration: 0.25, delay: Math.min(index * 0.04, 0.2) }}
+                        className={`border-2 border-black nb-shadow-lg rounded-2xl p-6 flex flex-col justify-between gap-5 ${
+                          isTopSuggestion ? 'bg-[#ffe17c]' : 'bg-white'
+                        }`}
+                      >
+                        <div className="space-y-4">
+                          <div className="flex flex-wrap items-start justify-between gap-3 pb-4 border-b-2 border-black/20">
+                            <div className="flex items-center gap-4">
+                              <ProfileAvatar
+                                name={cand.firstName}
+                                photoUrl={cand.photoUrl}
+                                sizeClass="w-20 h-20"
+                                textClass="text-2xl"
+                              />
+                              <div>
+                                <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                  {isTopSuggestion && (
+                                    <span className="px-2 py-0.5 bg-black text-[#ffe17c] rounded-md font-mono text-[10px] font-bold uppercase">
+                                      Top Interest Match
+                                    </span>
+                                  )}
+                                  <span className="px-2 py-0.5 bg-[#b7c6c2] border border-black rounded-md font-mono text-[10px] font-bold text-black tabular-nums">
+                                    {matchPct}% Fit
+                                  </span>
+                                </div>
+                                <h3 className="font-display text-2xl font-extrabold text-black">
+                                  {cand.firstName}, <span className="tabular-nums">{cand.age}</span>
+                                </h3>
+                                <p className="font-mono text-xs font-bold text-black/75">
+                                  {cand.city}
+                                  {cand.occupation ? ` · ${cand.occupation}` : ''}
+                                </p>
+                              </div>
+                            </div>
+
                             <button
                               type="button"
-                              onClick={onGoToPreferences}
-                              className="inline-block font-bold underline text-black cursor-pointer pt-0.5"
+                              disabled={actionBusy}
+                              onClick={() => handleBlockUser(cand.userId)}
+                              title={`Block ${cand.firstName}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 bg-white border-2 border-black rounded-lg text-[11px] font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer"
                             >
-                              Adjust Age Range in Preferences
+                              <Ban className="w-3 h-3" />
+                              <span>Block</span>
                             </button>
+                          </div>
+
+                          {cand.sharedInterests.length > 0 && (
+                            <div className="bg-white border-2 border-black rounded-xl p-3.5">
+                              <p className="font-mono text-[10px] font-bold uppercase text-black/70 mb-2">
+                                Matched Interests ({cand.sharedInterests.length})
+                              </p>
+                              <div className="flex flex-wrap gap-1.5">
+                                {cand.sharedInterests.map((interest) => (
+                                  <span
+                                    key={interest}
+                                    className="px-2.5 py-1 bg-[#b7c6c2] border border-black rounded-lg text-[11px] font-bold text-black"
+                                  >
+                                    {interest}
+                                  </span>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          <p className="text-sm font-medium text-black/90 leading-relaxed">
+                            {cand.bioSummary}
+                          </p>
+
+                          {cand.lifestyleRhythm && (
+                            <p className="text-xs font-medium text-black/75 leading-relaxed">
+                              <span className="font-bold text-black">Rhythm:</span>{' '}
+                              {cand.lifestyleRhythm}
+                            </p>
+                          )}
+
+                          {cand.coreValues.length > 0 && (
+                            <p className="text-xs font-bold text-black/80">
+                              Core values: {cand.coreValues.join(' · ')}
+                            </p>
                           )}
                         </div>
-                      )}
+
+                        <div className="flex items-center gap-2.5 pt-4 border-t-2 border-black/15">
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() =>
+                              void handleLikeCandidate({
+                                candidate: cand,
+                                similarityScore: cand.similarityScore,
+                                sharedInterests: cand.sharedInterests,
+                              })
+                            }
+                            className="nb-btn-primary flex-1 inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-bold cursor-pointer disabled:opacity-60"
+                          >
+                            <Heart className="w-4 h-4" />
+                            <span>Like (Swipe Right) &amp; Chat</span>
+                          </button>
+                          <button
+                            type="button"
+                            disabled={actionBusy}
+                            onClick={() => void handlePassCandidate(cand)}
+                            className="nb-btn-secondary inline-flex items-center justify-center gap-1.5 px-4 py-2.5 text-xs font-bold cursor-pointer disabled:opacity-60"
+                          >
+                            <X className="w-4 h-4" />
+                            <span>Pass</span>
+                          </button>
+                        </div>
+                      </motion.div>
+                    );
+                  })}
+                </div>
+              </section>
+            ) : (
+              !candidatePreview && (
+                <div className="bg-[#ffe17c] border-2 border-black nb-shadow-lg rounded-2xl overflow-hidden grid md:grid-cols-12">
+                  <div className="md:col-span-5 bg-[#b7c6c2] border-b-2 md:border-b-0 md:border-r-2 border-black">
+                    <img
+                      src="/src/assets/images/match_courtyard_ambient_1795982461500.jpg"
+                      alt="Sunlit plaster courtyard with terracotta planter"
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover min-h-[260px]"
+                    />
+                  </div>
+                  <div className="md:col-span-7 p-8 flex flex-col justify-center">
+                    <p className="font-mono text-xs font-bold uppercase text-black/70 mb-2">
+                      Ready for Discovery
+                    </p>
+                    <h2 className="font-display text-3xl font-extrabold tracking-tight text-black mb-3">
+                      Run your compatibility search
+                    </h2>
+                    <p className="text-sm font-medium text-black/80 leading-relaxed mb-4">
+                      Every candidate passes 8 deterministic eligibility gates first (Male ↔ Female,
+                      18+, mutual age range, active account status, excluding blocked, swiped, and
+                      already matched profiles), then shared interests &amp; AI rank your strongest
+                      fits. If no match is available yet, your profile automatically moves to the
+                      Waiting List.
+                    </p>
+                    {eligiblePoolCount !== null && (
+                      <div className="mb-5 space-y-2.5">
+                        <p className="font-mono text-xs font-bold text-black/80 tabular-nums">
+                          {eligiblePoolCount === 0
+                            ? onWaitlist
+                              ? '0 new unswiped matches right now — your profile is queued on the Waiting List.'
+                              : '0 eligible unswiped members match all filters right now.'
+                            : `${eligiblePoolCount} eligible verified member${eligiblePoolCount === 1 ? '' : 's'} currently available`}
+                        </p>
+
+                        {eligiblePoolCount === 0 && poolBreakdown && (
+                          <div className="p-3.5 rounded-xl bg-white border-2 border-black text-xs space-y-1.5">
+                            <p className="font-bold text-black">
+                              Active profile: {myProfile.firstName} (Age {myProfile.age},{' '}
+                              {myProfile.gender === 'man' ? 'Male' : 'Female'}) · Your age filter:{' '}
+                              {Math.max(18, myPrefs?.minAge ?? myProfile.prefMinAge ?? 18)}–
+                              {Math.min(99, myPrefs?.maxAge ?? myProfile.prefMaxAge ?? 99)}
+                            </p>
+                            <p className="font-medium text-black/80">
+                              {poolBreakdown.likedWaiting > 0
+                                ? `${poolBreakdown.likedWaiting} profile${poolBreakdown.likedWaiting === 1 ? '' : 's'} already liked — view them below in All Profiles You Liked.`
+                                : poolBreakdown.outsideMyAge > 0
+                                  ? `${poolBreakdown.outsideMyAge} active member${poolBreakdown.outsideMyAge === 1 ? '' : 's'} outside your selected age range.`
+                                  : poolBreakdown.outsideTheirAge > 0
+                                    ? `${poolBreakdown.outsideTheirAge} active member${poolBreakdown.outsideTheirAge === 1 ? '' : 's'} have an age range that excludes age ${myProfile.age}.`
+                                    : poolBreakdown.passedOrBlocked > 0
+                                      ? `${poolBreakdown.passedOrBlocked} profile${poolBreakdown.passedOrBlocked === 1 ? '' : 's'} already passed or blocked.`
+                                      : `${poolBreakdown.oppositeGenderActive} opposite-gender active profiles in pool right now.`}
+                            </p>
+                            {onGoToPreferences && poolBreakdown.outsideMyAge > 0 && (
+                              <button
+                                type="button"
+                                onClick={onGoToPreferences}
+                                className="inline-block font-bold underline text-black cursor-pointer pt-0.5"
+                              >
+                                Adjust Age Range in Preferences
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div>
+                      <button
+                        type="button"
+                        disabled={findingMatch}
+                        onClick={handleFindMatch}
+                        className="nb-btn-primary px-6 py-3 text-sm font-bold cursor-pointer"
+                      >
+                        {findingMatch ? 'Evaluating Compatibility...' : 'Find My Curated Match'}
+                      </button>
                     </div>
-                  )}
-                  <div>
-                    <button
-                      type="button"
-                      disabled={findingMatch}
-                      onClick={handleFindMatch}
-                      className="nb-btn-primary px-6 py-3 text-sm font-bold cursor-pointer"
-                    >
-                      {findingMatch ? 'Evaluating Compatibility...' : 'Find My Curated Match'}
-                    </button>
                   </div>
                 </div>
-              </div>
-            </div>
-          )
+              )
+            )}
+          </div>
         ) : (
           <div className="space-y-8">
             {/* Curated Match Reveal Card */}
@@ -1924,25 +2199,39 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
           </div>
         )}
 
-        {pendingLikedEntries.length > 0 && (
-          <section className="mt-10 space-y-4">
+        {allLikedEntries.length > 0 && (
+          <section className="mt-12 space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3 border-t-2 border-black pt-8">
               <div>
                 <p className="font-mono text-xs font-bold uppercase text-black/70 mb-1">
-                  Pending Mutual Confirmation
+                  Saved in Your Account
                 </p>
                 <h2 className="font-display text-2xl font-extrabold tracking-tight text-black">
-                  Profiles You Liked ({pendingLikedEntries.length})
+                  All Profiles You Liked ({allLikedEntries.length})
                 </h2>
               </div>
-              <span className="px-3.5 py-1.5 bg-[#b7c6c2] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black">
-                Waiting for Mutual Like
+              <span className="px-3.5 py-1.5 bg-[#ffe17c] border-2 border-black nb-shadow-sm rounded-xl text-xs font-mono font-bold text-black">
+                Right-Swiped Profiles
               </span>
             </div>
 
             <div className="grid md:grid-cols-2 gap-5">
-              {pendingLikedEntries.map(({ swipe, profile }) => {
-                const displayName = profile?.firstName || 'Verified Member';
+              {allLikedEntries.map(({ swipe, profile, matchDoc, sharedInterests }) => {
+                const snap = matchDoc
+                  ? matchDoc.userAId === uid
+                    ? matchDoc.partnerSnapshotB
+                    : matchDoc.partnerSnapshotA
+                  : null;
+                const displayName = profile?.firstName || snap?.firstName || 'Verified Member';
+                const avatarPhoto = profile?.photoUrl || snap?.photoUrl;
+                const cityText = profile?.city || snap?.city;
+                const ageNum = profile?.age || snap?.age;
+                const occupationText = profile?.occupation || snap?.occupation;
+                const bioText = profile?.bioSummary || snap?.bioSummary;
+                const valuesList = profile?.coreValues?.length
+                  ? profile.coreValues
+                  : snap?.coreValues || [];
+
                 return (
                   <div
                     key={swipe.swipeId}
@@ -1953,14 +2242,14 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                         <div className="flex items-center gap-3.5">
                           <ProfileAvatar
                             name={displayName}
-                            photoUrl={profile?.photoUrl}
+                            photoUrl={avatarPhoto}
                             sizeClass="w-16 h-16"
                             textClass="text-2xl"
                           />
                           <div>
                             <p className="font-mono text-xs font-bold text-black/70">
-                              {profile
-                                ? `${profile.city} · Age ${profile.age}${profile.occupation ? ` · ${profile.occupation}` : ''}`
+                              {cityText && ageNum
+                                ? `${cityText} · Age ${ageNum}${occupationText ? ` · ${occupationText}` : ''}`
                                 : 'Account paused or temporarily hidden'}
                             </p>
                             <h3 className="font-display text-2xl font-extrabold text-black mt-0.5">
@@ -1968,42 +2257,59 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                             </h3>
                           </div>
                         </div>
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-[#ffe17c] border-2 border-black rounded-lg text-[11px] font-mono font-bold text-black">
+                        <span
+                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 border-2 border-black rounded-lg text-[11px] font-mono font-bold text-black ${
+                            matchDoc ? 'bg-[#ffe17c]' : 'bg-[#b7c6c2]'
+                          }`}
+                        >
                           <Heart className="w-3 h-3 fill-black" />
-                          <span>{profile ? 'Liked · Ready to Chat' : 'Liked · Paused'}</span>
+                          <span>{matchDoc ? 'Chat Unlocked' : 'Liked'}</span>
                         </span>
                       </div>
 
-                      {profile ? (
+                      {sharedInterests.length > 0 && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {sharedInterests.map((item) => (
+                            <span
+                              key={item}
+                              className="px-2 py-0.5 bg-[#b7c6c2] border border-black rounded-md text-[11px] font-bold text-black"
+                            >
+                              {item}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {bioText ? (
                         <>
                           <p className="text-sm font-medium text-black/85 leading-relaxed">
-                            {profile.bioSummary}
+                            {bioText}
                           </p>
-                          {profile.coreValues.length > 0 && (
+                          {valuesList.length > 0 && (
                             <p className="text-xs font-bold text-black/75">
-                              Core values: {profile.coreValues.join(' · ')}
+                              Core values: {valuesList.join(' · ')}
                             </p>
                           )}
                         </>
                       ) : (
                         <p className="text-xs font-medium text-black/70 leading-relaxed">
-                          This member is currently paused. If they reactivate, you can open chat right away.
+                          This member is currently paused. Their profile stays saved here in your liked list.
                         </p>
                       )}
                     </div>
 
                     <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t-2 border-black/15">
                       <span className="text-[11px] font-bold text-black/65">
-                        {profile
-                          ? `You liked ${displayName} — open private chat anytime.`
+                        {matchDoc || profile
+                          ? `Right-swiped · open private chat anytime.`
                           : `Awaiting ${displayName} to reactivate.`}
                       </span>
                       <div className="flex items-center gap-2">
-                        {profile && (
+                        {(matchDoc || profile) && (
                           <button
                             type="button"
                             disabled={actionBusy}
-                            onClick={() => handleOpenChatFromLiked(swipe, profile)}
+                            onClick={() => void handleOpenChatFromLiked(swipe, profile, matchDoc)}
                             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-black text-[#ffe17c] border-2 border-black rounded-lg text-xs font-bold hover:bg-[#ffe17c] hover:text-black transition-colors cursor-pointer disabled:opacity-50"
                           >
                             <MessageSquare className="w-3.5 h-3.5" />
@@ -2013,7 +2319,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                         <button
                           type="button"
                           disabled={actionBusy}
-                          onClick={() => handleWithdrawLike(swipe, displayName)}
+                          onClick={() => void handleWithdrawLike(swipe, displayName, matchDoc)}
                           className="px-3 py-1.5 bg-white border-2 border-black rounded-lg text-xs font-bold text-black hover:bg-[#ffe17c] transition-colors cursor-pointer disabled:opacity-50"
                         >
                           Remove Like
@@ -2021,7 +2327,7 @@ export function MatchView({ onGoToInterview, onGoToPreferences }: MatchViewProps
                         <button
                           type="button"
                           disabled={actionBusy}
-                          onClick={() => handleBlockUser(swipe.toUserId)}
+                          onClick={() => handleBlockUser(swipe.toUserId, matchDoc?.id)}
                           className="px-3 py-1.5 bg-white border-2 border-black rounded-lg text-xs font-bold text-[#B91C1C] hover:bg-black hover:text-white transition-colors cursor-pointer disabled:opacity-50"
                         >
                           Block

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { areWithinMutualDistance } from '../src/lib/location.ts';
 import {
+  computeSharedInterests,
   cosineSimilarity,
   filterAndRankCandidates,
 } from '../src/lib/matchingMath.ts';
@@ -182,3 +183,83 @@ test('filterAndRankCandidates caps shortlist to 20 profiles and excludes legacy 
   assert.equal(ranked.length, 20);
   assert.equal(ranked.some((p) => p.userId.startsWith('starter_')), false);
 });
+
+test('computeSharedInterests extracts overlapping values, topics, intent, city and ranks matched-interest candidates higher', () => {
+  const member = makeProfile({
+    userId: 'member_interests',
+    gender: 'man',
+    age: 28,
+    city: 'Seattle',
+    occupation: 'Software Engineer',
+    bioSummary: 'Enjoy morning running, cooking dinner with friends, and reading books.',
+    lifestyleRhythm: 'Early gym workouts and calm weekends.',
+    relationshipIntent: 'long-term',
+    coreValues: ['Honesty', 'Kindness', 'Curiosity'],
+    embedding: [0.8, 0.6, 0, 0],
+  });
+
+  const matchedInterestCand = makeProfile({
+    userId: 'cand_shared_interests',
+    gender: 'woman',
+    age: 27,
+    city: 'Seattle',
+    occupation: 'Product Designer',
+    bioSummary: 'Love outdoor running, baking and coffee, and reading fiction.',
+    lifestyleRhythm: 'Active yoga mornings and quiet evenings.',
+    relationshipIntent: 'long-term',
+    coreValues: ['Honesty', 'Curiosity', 'Humor'],
+    embedding: [0.8, 0.6, 0, 0],
+  });
+
+  const lowOverlapCand = makeProfile({
+    userId: 'cand_low_overlap',
+    gender: 'woman',
+    age: 27,
+    city: 'Austin',
+    occupation: 'Lawyer',
+    bioSummary: 'Busy trial schedule and late nights.',
+    lifestyleRhythm: 'Fast-paced weekdays.',
+    relationshipIntent: 'open-intentional',
+    coreValues: ['Ambition', 'Independence'],
+    embedding: [0.8, 0.6, 0, 0],
+  });
+
+  const shared = computeSharedInterests(member, matchedInterestCand);
+  assert.ok(shared.sharedInterests.includes('Honesty'));
+  assert.ok(shared.sharedInterests.includes('Curiosity'));
+  assert.ok(shared.sharedInterests.includes('Fitness & Outdoors'));
+  assert.ok(shared.sharedInterests.includes('Reading & Writing'));
+  assert.ok(shared.sharedInterests.includes('Cooking & Food'));
+
+  const minimalA = makeProfile({
+    userId: 'min_a',
+    city: 'Seattle',
+    bioSummary: 'Simple profile.',
+    communicationStyle: 'Warm.',
+    lifestyleRhythm: 'Balanced.',
+    coreValues: [],
+  });
+  const minimalB = makeProfile({
+    userId: 'min_b',
+    gender: 'woman',
+    city: 'Seattle',
+    bioSummary: 'Simple profile.',
+    communicationStyle: 'Warm.',
+    lifestyleRhythm: 'Balanced.',
+    coreValues: [],
+  });
+  const minimalShared = computeSharedInterests(minimalA, minimalB);
+  assert.ok(minimalShared.sharedInterests.includes('Aligned Relationship Intent'));
+  assert.ok(minimalShared.sharedInterests.includes('Same City (Seattle)'));
+
+  const ranked = filterAndRankCandidates(
+    member,
+    null,
+    [lowOverlapCand, matchedInterestCand],
+    new Set(),
+  );
+  assert.equal(ranked.length, 2);
+  assert.equal(ranked[0].userId, 'cand_shared_interests');
+  assert.ok(ranked[0].interestScore > ranked[1].interestScore);
+});
+

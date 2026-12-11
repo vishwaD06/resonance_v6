@@ -136,4 +136,13 @@ test('Rules and UI support right-swipe chat unlock, gender selection, history, p
     'utf8',
   );
   assert.match(adminSrc, /Permanently Delete/);
+
+  const matchSrc = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/components/MatchView.tsx'),
+    'utf8',
+  );
+  assert.match(matchSrc, /All Profiles You Liked/);
+  assert.match(matchSrc, /Suggested Profiles for You/);
+  assert.match(matchSrc, /Matched Interests/);
 });
+

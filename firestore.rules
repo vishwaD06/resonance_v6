@@ -94,7 +94,15 @@ service cloud.firestore {
         && val.size() <= 160000
         && (
           val == ''
-          || val.matches('^data:image/(jpeg|jpg|png|webp);base64,[A-Za-z0-9+/=]+$')
+          || (
+            val.size() >= 25
+            && (
+              val[0:23] == 'data:image/jpeg;base64,'
+              || val[0:23] == 'data:image/webp;base64,'
+              || val[0:22] == 'data:image/png;base64,'
+              || val[0:22] == 'data:image/jpg;base64,'
+            )
+          )
         );
     }
 

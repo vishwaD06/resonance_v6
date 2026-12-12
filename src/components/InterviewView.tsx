@@ -220,6 +220,7 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             updatedAt: serverTimestamp(),
           });
         } else {
+          const ex = existingSnap.data() as Partial<MatchProfile>;
           await updateDoc(profileRef, {
             firstName: firstName.trim().slice(0, 40),
             age: cleanAge,
@@ -227,6 +228,13 @@ export function InterviewView({ onCompleteNavigate }: InterviewViewProps) {
             city: city.trim().slice(0, 80),
             occupation: occupation.trim().slice(0, 80),
             relationshipIntent,
+            ...(ex.bioSummary === undefined ? { bioSummary: '' } : {}),
+            ...(ex.communicationStyle === undefined ? { communicationStyle: '' } : {}),
+            ...(ex.lifestyleRhythm === undefined ? { lifestyleRhythm: '' } : {}),
+            ...(ex.coreValues === undefined ? { coreValues: [] } : {}),
+            ...(ex.embedding === undefined ? { embedding: [] } : {}),
+            ...(ex.interviewCompleted === undefined ? { interviewCompleted: false } : {}),
+            ...(ex.activeForMatching === undefined ? { activeForMatching: false } : {}),
             ...(photoUrl ? { photoUrl } : {}),
             updatedAt: serverTimestamp(),
           });

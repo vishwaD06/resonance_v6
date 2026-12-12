@@ -1,6 +1,6 @@
 const MAX_RAW_FILE_BYTES = 10 * 1024 * 1024;
 const TARGET_DIMENSION_PX = 400;
-const MAX_DATA_URL_LENGTH = 150000;
+const MAX_DATA_URL_LENGTH = 140000;
 
 export function isValidProfilePhotoDataUrl(value?: string | null): value is string {
   if (!value || typeof value !== 'string') return false;

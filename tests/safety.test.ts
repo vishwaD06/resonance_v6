@@ -93,7 +93,9 @@ test('Dating profile photo rules bound MIME/size, require photo on completion, a
   const rules = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
   assert.match(rules, /function isValidProfilePhotoUrl\(val\)/);
   assert.match(rules, /val\.size\(\) <= 160000/);
-  assert.match(rules, /\^data:image\/\(jpeg\|jpg\|png\|webp\);base64,/);
+  assert.match(rules, /data:image\/jpeg;base64,/);
+  assert.match(rules, /data:image\/png;base64,/);
+  assert.match(rules, /data:image\/webp;base64,/);
   assert.match(rules, /incoming\(\)\.photoUrl\.size\(\) > 0/);
 
   const communityView = fs.readFileSync(

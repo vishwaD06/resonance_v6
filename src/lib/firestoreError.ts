@@ -84,7 +84,7 @@ export async function runWithTokenRetry<T>(operation: () => Promise<T>): Promise
     try {
       await auth.currentUser.reload();
       await auth.currentUser.getIdToken(true);
-      await new Promise((resolve) => window.setTimeout(resolve, 300));
+      await new Promise((resolve) => window.setTimeout(resolve, 600));
     } catch {
       // Ignore refresh failure and surface original error on retry
     }
